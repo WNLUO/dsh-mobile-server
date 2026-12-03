@@ -1,5 +1,6 @@
 <h3 align="center">DSH Mobile Server</h3>
 
+<!-- 2026-12-03 移除入群入口与相关说明。 -->
 <p align="center">
   <img src="assets/banner.jpg" alt="AI-HUB：手机和平板上的 DeepSeek Harness 会话界面" width="760">
 </p>
@@ -109,11 +110,7 @@ DeepSeek Harness 跑在家里的电脑上，人出门在外，手机要连回来
 
 ## 交流与反馈
 
-<p align="center">
-  <img src="assets/wechat-group.png" alt="企业微信群二维码" width="180">
-</p>
-
-扫上面的码进企业微信群。不方便的话发邮件到 <admin@wnluo.com> 或 <wnluo2@gmail.com>。用着顺手就给仓库点个 star。
+有问题发邮件到 <admin@wnluo.com> 或 <wnluo2@gmail.com>。用着顺手就给仓库点个 star。
 
 ## License
 

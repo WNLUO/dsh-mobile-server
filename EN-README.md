@@ -1,5 +1,6 @@
 <h3 align="center">DSH Mobile Server</h3>
 
+<!-- 2026-12-03 Removed WeCom group QR entry and related notes. -->
 <p align="center">
   <img src="assets/banner.jpg" alt="AI-HUB: DeepSeek Harness sessions on a phone and a tablet" width="760">
 </p>
@@ -109,11 +110,7 @@ The desktop plugin and the phone app both live at <https://github.com/WNLUO/dsh-
 
 ## Contact
 
-<p align="center">
-  <img src="assets/wechat-group.png" alt="WeCom group QR code" width="180">
-</p>
-
-Scan the code above to join our WeCom group. If that is awkward, email <admin@wnluo.com> or <wnluo2@gmail.com>. If it works well for you, a star on the repository helps.
+Email <admin@wnluo.com> or <wnluo2@gmail.com>. If it works well for you, a star on the repository helps.
 
 ## License
 
