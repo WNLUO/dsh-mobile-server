@@ -1,5 +1,6 @@
 // 默认列表的上游 5xx 使用已授权镜像兜底，取消原响应并在应答结束后释放名额。
 // blob 写入由每隧道有界 worker 处理，主分发保持流量畅通。
+// wsOpen 逐帧排空预排队帧，失败的留在队列里，后续帧再触发重试。
 //! 按字节预算转发 HTTP / WS 帧，并管理上传错误与响应暂停恢复。
 //!
 //! 响应方向达到高水位先暂停宿主，回落后恢复；字节硬上限与暂停期限负责收尾。
@@ -850,24 +851,22 @@ pub fn handle_tunnel_frame(tunnel: &Arc<Tunnel>, instance_id: &str, frame_type: 
             }
         }
         t::WS_OPEN => {
+            let mut pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(Pending::Ws(entry)) = pending.get_mut(&id) else { return };
+            if entry.phone_tx.is_none() { return; }
+            // 同一把锁中按原顺序送回宿主，不能把上行数据投给 phone_tx。
+            // 排空失败不关连接：帧留在队列里，后续上行/下行帧都能再触发排空。
+            entry.opened = true;
+            ws::drain_queued_upstream(tunnel, id, entry);
+        }
+        t::WS_TEXT | t::WS_BINARY => {
             let failed = {
                 let mut pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(Pending::Ws(entry)) = pending.get_mut(&id) else { return };
                 if entry.phone_tx.is_none() { return; }
-                // 同一把锁中按原顺序送回宿主，不能把上行数据投给 phone_tx。
-                let queued = std::mem::take(&mut entry.queued);
-                entry.queued_bytes = 0;
-                let sent = queued.into_iter().all(|message| ws::send_phone_frame(tunnel, id, message));
-                entry.ready = sent;
-                !sent
-            };
-            if failed { close_phone_ws(tunnel, id, 1013, "phone ws backpressure"); }
-        }
-        t::WS_TEXT | t::WS_BINARY => {
-            let failed = {
-                let pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(Pending::Ws(entry)) = pending.get(&id) else { return };
-                if entry.phone_tx.is_none() { return; }
+                if entry.opened && !entry.ready {
+                    ws::drain_queued_upstream(tunnel, id, entry);
+                }
                 let limit = crate::config().max_ws_queue_bytes;
                 if payload.len() > limit.saturating_sub(entry.phone_bytes.load(Ordering::SeqCst)) {
                     true

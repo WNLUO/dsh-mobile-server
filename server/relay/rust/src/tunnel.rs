@@ -1,11 +1,11 @@
-// 隧道心跳仅使用额外1KiB排队余量，普通数据预算保持不变。
+// 隧道心跳 PING/PONG 与控制帧同口径放行积压门槛，普通数据预算保持不变。
 //! 管理单条隧道、转发名额与双向排队字节预算。
 //!
 //! 自建版没有实例注册、没有多租户：同一时刻只服务**一条**宿主隧道。新连接直接取代旧的
 //! ——旧连接上还挂着的请求会被一次性失败掉，否则那些帧会继续被处理进一个已经没人要的
 //! 隧道对象（旧连接可能还停在 OPEN，收不到 close 帧）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,10 +63,12 @@ pub struct HttpHead {
 pub struct WsPending {
     /// 发往手机 WS 的通道。手机那条连接由它自己的任务读。
     pub phone_tx: Option<mpsc::Sender<Message>>,
-    /// 宿主已经确认 wsOpen。
+    /// 宿主已经确认 wsOpen（可能尚未排空成功，排空失败后仍允许再试）。
+    pub opened: bool,
+    /// 宿主已经确认 wsOpen 且预排队帧已排空。
     pub ready: bool,
-    /// 未就绪时暂存的上行帧与字节数。
-    pub queued: Vec<Message>,
+    /// 未就绪时暂存的上行帧与字节数；失败帧放回队首，后续帧原序保留。
+    pub queued: VecDeque<Message>,
     pub queued_bytes: usize,
     /// 下行队列与正在写出的数据共用一个字节预算。
     pub phone_bytes: Arc<AtomicUsize>,
@@ -82,7 +84,7 @@ impl WsPending {
             return false;
         }
         self.queued_bytes += bytes;
-        self.queued.push(message);
+        self.queued.push_back(message);
         true
     }
 
@@ -136,19 +138,22 @@ pub struct Tunnel {
 
 /// 隧道发往宿主方向的积压上限（与 Node 版同名常量）。
 pub const MAX_TUNNEL_BUFFERED_BYTES: i64 = 16 * 1024 * 1024;
-const HEARTBEAT_BUFFER_RESERVE_BYTES: i64 = 1024;
 /// 停读手机上行的高水位。
 pub const TUNNEL_FEED_HIGH_WATER_BYTES: i64 = MAX_TUNNEL_BUFFERED_BYTES / 2;
 /// 回落到这个水位就恢复读。
 pub const TUNNEL_FEED_LOW_WATER_BYTES: i64 = MAX_TUNNEL_BUFFERED_BYTES / 4;
 
-/// 不受积压门槛管的小控制帧：取消 / 暂停 / 恢复 / 关闭。
+/// 不受积压门槛管的小控制帧：取消 / 暂停 / 恢复 / 关闭 / 心跳。
 ///
 /// 积压恰恰是最需要它们的时候。一帧取消送不出去，宿主会继续往一条已经堵死的管道里灌；
-/// 一帧关闭送不出去，宿主本机那条上游连接永远等不到收尾。它们一共九字节，放行不会
-/// 让积压变坏。带数据的帧照旧被挡——那正是背压本身。
+/// 一帧关闭送不出去，宿主本机那条上游连接永远等不到收尾。心跳一样是几字节：中转 PING
+/// 发不出去、PONG 回不来，两端会把还在传数据的隧道同时判死。放行不会让积压变坏。
+/// 带数据的帧照旧被挡——那正是背压本身。
 fn is_control_frame(frame_type: u8) -> bool {
-    matches!(frame_type, t::HTTP_CANCEL | t::HTTP_PAUSE | t::HTTP_RESUME | t::WS_CLOSE)
+    matches!(
+        frame_type,
+        t::HTTP_CANCEL | t::HTTP_PAUSE | t::HTTP_RESUME | t::WS_CLOSE | t::PING | t::PONG
+    )
 }
 
 impl Tunnel {
@@ -342,14 +347,12 @@ impl Tunnel {
             return false;
         }
         let control = is_control_frame(frame_type);
-        let heartbeat = matches!(frame_type, t::PING | t::PONG) && matches!(&payload, Payload::Empty);
-        let limit = MAX_TUNNEL_BUFFERED_BYTES + if heartbeat { HEARTBEAT_BUFFER_RESERVE_BYTES } else { 0 };
-        if !control && self.backlog() > limit {
+        if !control && self.backlog() > MAX_TUNNEL_BUFFERED_BYTES {
             return false;
         }
         let frame = encode_frame(frame_type, id as u32, &payload);
         let len = frame.len() as i64;
-        if !control && self.backlog() + len > limit {
+        if !control && self.backlog() + len > MAX_TUNNEL_BUFFERED_BYTES {
             return false;
         }
         // 记账在真正入队之前：入队之后写任务随时可能发出并减回去。
@@ -534,7 +537,7 @@ mod tests {
         let tunnel = tunnel();
         let entry = || {
             let (phone_tx, _phone_rx) = mpsc::channel(1);
-            WsPending { phone_tx: Some(phone_tx), ready: false, queued: Vec::new(), queued_bytes: 0,
+            WsPending { phone_tx: Some(phone_tx), opened: false, ready: false, queued: VecDeque::new(), queued_bytes: 0,
                 phone_bytes: Arc::new(AtomicUsize::new(0)), last_active: Instant::now() }
         };
         let mut config = Config::default();
@@ -669,7 +672,9 @@ mod tests {
 
     #[test]
     fn control_frames_bypass_backlog_limit() {
-        for frame_type in [t::HTTP_CANCEL, t::HTTP_PAUSE, t::HTTP_RESUME, t::WS_CLOSE] {
+        for frame_type in [
+            t::HTTP_CANCEL, t::HTTP_PAUSE, t::HTTP_RESUME, t::WS_CLOSE, t::PING, t::PONG,
+        ] {
             assert!(is_control_frame(frame_type), "{frame_type:#04x} 应当被放行");
         }
         for frame_type in [t::HTTP_CHUNK, t::HTTP_BODY, t::WS_TEXT] {
@@ -718,6 +723,8 @@ mod tests {
         tunnel.backlog.store(MAX_TUNNEL_BUFFERED_BYTES + 1, Ordering::SeqCst);
         assert!(!tunnel.send_empty(t::HTTP_END, 1), "数据帧该被背压挡住");
         assert!(tunnel.send_empty(t::HTTP_CANCEL, 1), "控制帧必须放行");
+        assert!(tunnel.send_empty(t::PING, 1), "心跳帧必须放行");
+        assert!(tunnel.send_empty(t::PONG, 1), "心跳回包必须放行");
     }
 
     #[test]
@@ -835,23 +842,18 @@ mod tests {
 
 
 #[cfg(test)]
-mod heartbeat_budget_tests {
+mod heartbeat_tests {
     use super::*;
 
     #[test]
-    fn heartbeats_have_bounded_reserve_without_increasing_data_budget() {
+    fn heartbeats_bypass_backlog_limit_without_increasing_data_budget() {
         for kind in [t::PING, t::PONG] {
             let (tx, mut rx) = mpsc::channel(8);
             let tunnel = Tunnel::new(tx);
-            tunnel.backlog.store(MAX_TUNNEL_BUFFERED_BYTES, Ordering::SeqCst);
-            assert!(tunnel.send_empty(kind, 0), "满数据预算仍可排空心跳");
+            tunnel.backlog.store(MAX_TUNNEL_BUFFERED_BYTES * 2, Ordering::SeqCst);
+            assert!(tunnel.send_empty(kind, 0), "拥塞时心跳照旧放行");
             assert!(rx.try_recv().is_ok());
-            assert!(!tunnel.send_frame(t::WS_TEXT, 1, Payload::Bytes(vec![1])));
-            tunnel.backlog.store(MAX_TUNNEL_BUFFERED_BYTES + HEARTBEAT_BUFFER_RESERVE_BYTES - 9, Ordering::SeqCst);
-            assert!(tunnel.send_empty(kind, 0), "最后一帧必须精确落在余量边界");
-            assert!(!tunnel.send_empty(kind, 0), "余量同样有上限");
-            tunnel.backlog.store(MAX_TUNNEL_BUFFERED_BYTES, Ordering::SeqCst);
-            assert!(!tunnel.send_frame(kind, 0, Payload::Bytes(vec![1])), "带载荷的伪心跳不能使用余量");
+            assert!(!tunnel.send_frame(t::WS_TEXT, 1, Payload::Bytes(vec![1])), "数据帧仍被背压挡住");
         }
     }
 }

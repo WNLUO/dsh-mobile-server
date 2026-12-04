@@ -6,7 +6,9 @@
 //!
 //! 心跳与半开判定对齐 Node 版：隧道 15s ping、60s 没 pong 就认定死链；手机 WS 同形，
 //! 但只 terminate **这一条**，不碰隧道。
+//! 上行预排队帧在 wsOpen 后逐帧排空，失败的留在队列里等待再次触发，不会被整批丢掉。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -592,8 +594,9 @@ async fn accept_phone_ws_with_config(
     let phone_bytes = Arc::new(AtomicUsize::new(0));
     let reserved = tunnel.reserve_ws(&config, id, WsPending {
         phone_tx: Some(phone_tx),
+        opened: false,
         ready: false,
-        queued: Vec::new(),
+        queued: VecDeque::new(),
         queued_bytes: 0,
         phone_bytes: phone_bytes.clone(),
         last_active: Instant::now(),
@@ -763,18 +766,38 @@ async fn bridge_phone_io<S>(
     // 所有队列与socket半边释放后，调用方再统一归还名额。
 }
 
+/// wsOpen 后逐帧排空暂存的上行帧：成功的出队，失败的连同后续帧原序留在队列里。
+/// 调用者持有 pending 锁，新帧不会插到还没送出的旧帧前面。
+pub(crate) fn drain_queued_upstream(tunnel: &Arc<Tunnel>, id: u64, entry: &mut WsPending) -> bool {
+    while let Some(message) = entry.queued.pop_front() {
+        let bytes = message.len();
+        if send_phone_frame(tunnel, id, &message) {
+            entry.queued_bytes = entry.queued_bytes.saturating_sub(bytes);
+        } else {
+            entry.queued.push_front(message);
+            break;
+        }
+    }
+    entry.ready = entry.queued.is_empty();
+    entry.ready
+}
+
 /// pending 锁覆盖判 ready 与发帧，确保 wsOpen 排空队列时新帧不会抢先。
 fn forward_phone_data(tunnel: &Arc<Tunnel>, id: u64, message: Message, limit: usize) -> bool {
     let mut pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Pending::Ws(entry)) = pending.get_mut(&id) else { return false };
     if entry.phone_tx.is_none() { return false; }
+    if entry.opened && !entry.ready {
+        // 已 wsOpen 但上次排空失败：新上行帧是再次排空的触发点。
+        drain_queued_upstream(tunnel, id, entry);
+    }
     if !entry.ready {
         return entry.queue_upstream(message, limit);
     }
-    send_phone_frame(tunnel, id, message)
+    send_phone_frame(tunnel, id, &message)
 }
 
-pub(crate) fn send_phone_frame(tunnel: &Arc<Tunnel>, id: u64, message: Message) -> bool {
+pub(crate) fn send_phone_frame(tunnel: &Arc<Tunnel>, id: u64, message: &Message) -> bool {
     match message {
         Message::Text(text) => tunnel.send_frame(t::WS_TEXT, id, Payload::Bytes(text.as_bytes().to_vec())),
         Message::Binary(bytes) => tunnel.send_frame(t::WS_BINARY, id, Payload::Bytes(bytes.to_vec())),
@@ -813,7 +836,7 @@ mod tests {
     fn phone_entry() -> (WsPending, mpsc::Receiver<Message>) {
         let (phone_tx, phone_rx) = mpsc::channel(256);
         (WsPending {
-            phone_tx: Some(phone_tx), ready: false, queued: Vec::new(), queued_bytes: 0,
+            phone_tx: Some(phone_tx), opened: false, ready: false, queued: VecDeque::new(), queued_bytes: 0,
             phone_bytes: Arc::new(AtomicUsize::new(0)), last_active: Instant::now(),
         }, phone_rx)
     }
@@ -834,6 +857,41 @@ mod tests {
             assert_eq!(bytes.to_vec(), dsh_relay_protocol::encode_frame(kind, 1, &Payload::Bytes(payload.to_vec())).as_slice());
         }
         assert!(phone.try_recv().is_err(), "上行帧不能反送手机");
+        let pending = tunnel.pending.lock().unwrap();
+        let Some(Pending::Ws(entry)) = pending.get(&1) else { panic!("WS missing") };
+        assert!(entry.opened);
+        assert!(entry.ready);
+        assert!(entry.queued.is_empty());
+        assert_eq!(entry.queued_bytes, 0);
+    }
+
+    #[test]
+    fn ws_open_failed_drain_keeps_queue_and_retries_on_next_frame() {
+        let (out, mut frames) = mpsc::channel(16);
+        let tunnel = Tunnel::new(out);
+        let (entry, _phone) = phone_entry();
+        assert!(tunnel.reserve_ws(&crate::config::Config::default(), 1, entry));
+        assert!(forward_phone_data(&tunnel, 1, Message::Text("init".into()), 16));
+        assert!(forward_phone_data(&tunnel, 1, Message::Text("subscribe".into()), 16));
+        // 积压触顶：排空第一帧就失败。
+        tunnel.backlog.store(crate::tunnel::MAX_TUNNEL_BUFFERED_BYTES + 1, Ordering::SeqCst);
+        crate::proxy::handle_tunnel_frame(&tunnel, "", t::WS_OPEN, 1, &[]);
+        {
+            let pending = tunnel.pending.lock().unwrap();
+            let Some(Pending::Ws(entry)) = pending.get(&1) else { panic!("WS missing") };
+            assert!(entry.opened);
+            assert!(!entry.ready, "排空失败不能标记就绪");
+            assert_eq!(entry.queued.len(), 2, "失败帧与后续帧都要留在队列");
+            assert_eq!(entry.queued_bytes, 13);
+        }
+        assert!(frames.try_recv().is_err(), "失败帧不能悄悄丢掉");
+        // 积压回落后，下一个上行帧触发再次排空。
+        tunnel.backlog.store(0, Ordering::SeqCst);
+        assert!(forward_phone_data(&tunnel, 1, Message::Text("next".into()), 16));
+        for payload in ["init", "subscribe", "next"] {
+            let Message::Binary(bytes) = frames.try_recv().expect("上行帧") else { panic!("binary frame expected") };
+            assert_eq!(bytes.to_vec(), dsh_relay_protocol::encode_frame(t::WS_TEXT, 1, &Payload::Bytes(payload.as_bytes().to_vec())));
+        }
         let pending = tunnel.pending.lock().unwrap();
         let Some(Pending::Ws(entry)) = pending.get(&1) else { panic!("WS missing") };
         assert!(entry.ready);
