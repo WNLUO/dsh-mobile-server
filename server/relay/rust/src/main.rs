@@ -1,4 +1,5 @@
 // 2026-12-08：启动时解析隧道注册密钥（可选 TUNNEL_SECRET_AUTOGEN 生成并落盘）。
+// 2026-12-08：控制台初始化失败改为直接退出（不再退化为放行一切的纯转发）；主控地址只认 https/回环。
 //! 中转入口：安全监听默认值、可用控制面依赖与非阻塞存储初始化。
 //!
 //! 控制台（`PLATFORM_ENABLED=1`）是可选的：打开时它接管 `/api/platform/v1/**` 与
@@ -34,7 +35,7 @@ async fn main() {
 
     // 数据目录跟着控制台的库路径走，这样老部署（`PLATFORM_DB_PATH` 指到 /opt/.../data）
     // 不用改一行配置。自动生成的隧道注册密钥也落在这里。
-    let console_config = ConsoleConfig::from_env();
+    let mut console_config = ConsoleConfig::from_env();
     let data_dir = std::path::PathBuf::from(&console_config.db_path)
         .parent()
         .map(|p| p.to_path_buf())
@@ -86,7 +87,9 @@ async fn main() {
     ));
 
     // 控制台：默认关闭。配置不全时只打警告、不挡转发——中转的首要职责是转发，
-    // 登录配置缺了不该让整台服务起不来。
+    // 登录配置缺了不该让整台服务起不来。但 `PLATFORM_ENABLED=1` 是显式声明「这台要准入」：
+    // 这时初始化失败不能退化成无准入的纯转发，那等于把所有隧道悄悄放行。直接退出，
+    // 让 systemd 重启或人工介入，绝不留一个「看似在跑、实则准入全开」的进程。
 
     // blob 仓库必须落在绝对路径上。相对路径跟着进程 CWD 跑（systemd 下是 `/`、
     // 手动启是当时那个目录），重启一次就可能换一个地方——表现是「手机上以前推上来的
@@ -101,6 +104,18 @@ async fn main() {
         std::process::exit(1);
     }
     if console_config.enabled {
+        // 主控回包会写本机准入（admissionMode）。明文公网地址等于把准入开关交给路径上
+        // 任何中间人：回一个 200 带 open 就能锁死本地面板。这里在应用前判 scheme，
+        // 不安全就只记日志、清空地址——下面的 is_slave 随即判否，不落地成被控端。
+        if !console_config.master_url.is_empty()
+            && !dsh_relay::config::master_url_is_secure(&console_config.master_url)
+        {
+            log(format!(
+                "警告：主控地址 {} 不是 https 或回环，已忽略（明文公网主控可改写本机准入）",
+                console_config.master_url
+            ));
+            console_config.master_url.clear();
+        }
         for problem in console_config.problems() {
             log(format!("控制台配置问题：{problem}"));
         }
@@ -123,7 +138,10 @@ async fn main() {
                     console_config.api_prefix, console_config.web_prefix
                 ));
             }
-            Err(error) => log(format!("控制台启动失败，退化为纯转发：{error}")),
+            Err(error) => {
+                eprintln!("配置错误：控制台已开启但初始化失败（{error}），拒绝以无准入状态运行");
+                std::process::exit(1);
+            }
         }
     }
 

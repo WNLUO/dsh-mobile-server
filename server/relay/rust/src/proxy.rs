@@ -1,3 +1,4 @@
+// 2026-12-08：SSE 每设备配额改按请求出示的凭据摘要算，自报的设备标识只进日志。
 // 默认列表的上游 5xx 使用已授权镜像兜底，取消原响应并在应答结束后释放名额。
 // blob 写入由每隧道有界 worker 处理，主分发保持流量畅通。
 // wsOpen 逐帧排空预排队帧，失败的留在队列里，后续帧再触发重试。
@@ -196,19 +197,22 @@ async fn proxy_request_with_config(
         respond_text(&mut reader, 413, "body too large").await?;
         return Ok(());
     }
-    // 这台流是哪台设备开的：`X-Dsh-Device` 是 App 一直就带的路由标识（非秘密），
-    // 它缺了就退回设备凭据原文当键。两者都没有的老客户端统一落进同一个「未知设备」,
-    // 于是它们之间也会互相顶——宁可让未知那堆彼此顶，也不让一台失控设备吃光全场名额。
+    // 每设备 SSE 配额按**本机请求出示的凭据**算，不按 `X-Dsh-Device`：后者是 App 自报的
+    // 路由标识、非秘密，换个值就能绕过配额。凭据由宿主签发，两台不同设备拿不到同一份；
+    // 取第一份凭据的 sha256 当键，原文不落进 Pending、日志与账本（与镜像读鉴权同口径）。
+    // 两份凭据都没有的老客户端统一落进同一个「未知设备」——它们之间互相顶，也好过一台
+    // 失控设备换个自报标识就吃光全场名额。`X-Dsh-Device` 只在顶流日志里留作可读标识。
+    let device_label = head
+        .header("x-dsh-device")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty());
     let device_key = if is_sse {
-        head.header("x-dsh-device")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                head.header("x-dsh-device-credential")
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            })
-            .or_else(|| Some(String::from("<unknown>")))
+        Some(
+            crate::http::presented_credentials(&head)
+                .first()
+                .map(|credential| crate::mirror::sha256_hex(credential))
+                .unwrap_or_else(|| String::from("<unknown>")),
+        )
     } else {
         None
     };
@@ -224,7 +228,12 @@ async fn proxy_request_with_config(
                     send_terminal(sender, ResponseChunk::End);
                 }
                 drop(head);
-                log_sse_superseded(device, victim, limit);
+                // 日志用自报的设备标识（可读、非秘密），配额键仍是凭据摘要。
+                log_sse_superseded(
+                    device_label.unwrap_or(device),
+                    victim,
+                    limit,
+                );
             }
         }
     }

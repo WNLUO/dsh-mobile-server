@@ -1,5 +1,7 @@
 # dsh-relay（Rust）— 自建版中转
 
+> 环境变量默认值以 `src/console/config.rs` 为准；公开中转不要开冷启动管理员。
+
 一个二进制：**纯转发的中转** + **可选的中转控制台**。
 
 宿主端（跑在用户电脑上的 [dsh-mobile-plugin](https://github.com/WNLUO/dsh-mobile-plugin)）
@@ -153,24 +155,23 @@ GitHub 那份清单在后），所以 `SELF_UPDATE=1` 就够；**自己 `cargo b
 打开之后：
 
 - 网页在 `/platform/`，接口在 `/api/platform/v1/`。
-- **第一个用微信登录的人自动成为管理员**（也可以用 `PLATFORM_ADMIN_SUBS` 指名）。
+- **默认不自动提管理员**；用 `PLATFORM_ADMIN_SUBS` 指名。冷启动放号只有显式打开 `PLATFORM_BOOTSTRAP_FIRST_ADMIN` 才成立，公开中转不要开。
 - 管的是：**谁能建隧道**（准入模式 + 激活码 + 设备绑定），不是谁能配对。配对码、设备
   凭据、移动 token 仍然全在宿主侧，中转不碰。
 
 | 变量 | 默认 | 含义 |
 | --- | --- | --- |
 | `PLATFORM_ENABLED` | 关 | 设成 `1` 才装控制台 |
-| `PLATFORM_PUBLIC_BASE_URL` | `https://your-domain.example` | 对外基址，**必须改成你自己的域名**。登录回跳与 OTA 下载地址都按它拼，**不反射请求的 Host** |
+| `PLATFORM_PUBLIC_BASE_URL` | `http://127.0.0.1:8700` | 对外基址，**部署公开中转必须改成你自己的域名**。登录回跳与 OTA 下载地址都按它拼，**不反射请求的 Host** |
 | `PLATFORM_DB_PATH` | `data/console.db` | SQLite 库文件，生产数据 |
 | `PLATFORM_WEB_ROOT` | `<二进制旁边>/dist-console` | 面板前端产物目录，`npm run build:relay-console` 生成 |
-| `PLATFORM_SESSION_SECRET` | — | 会话密钥，至少 16 字符（不够只警告、不挡启动） |
 | `PLATFORM_SESSION_COOKIE` | `dsh_platform_session` | 会话 cookie 名，改名等于所有人掉线 |
 | `PLATFORM_SESSION_TTL_SECONDS` | 30 天 | 会话有效期 |
 | `PLATFORM_OIDC_ISSUER` | 空 | 你的 OIDC 登录系统基址 |
 | `PLATFORM_OIDC_REDIRECT_URI` | 由 public base + web prefix 拼出 | 回调地址，**必须在登录系统那边登记过** |
 | `PLATFORM_OIDC_CLIENT_ID` / `_CLIENT_SECRET` / `_SCOPE` | — | 微信 OIDC 客户端 |
 | `PLATFORM_ADMIN_SUBS` | 空 | 逗号分隔的身份白名单，命中直接提管理员（按 `sub:` / `openid:` 前缀形式填） |
-| `PLATFORM_BOOTSTRAP_FIRST_ADMIN` | 开 | 冷启动第一个登录的用户即管理员 |
+| `PLATFORM_BOOTSTRAP_FIRST_ADMIN` | 关 | 冷启动第一个登录的用户即管理员；**公开中转不要开**，用 `PLATFORM_ADMIN_SUBS` 指名 |
 | `PLATFORM_MASTER_URL` | 空 | **设了这台就是被控端**，定期向主控端上报 |
 | `PLATFORM_CLAIM_CODE` | 空 | 被控端的认领码（主控端着面板上生成） |
 | `PLATFORM_MASTER_TOKEN` | 空 | 被控端上报时带的 Bearer；主控端设了同一个值就只认带它的上报 |
@@ -294,15 +295,16 @@ npm run test:e2e
   T=$(mktemp -d)
   gunzip -c /opt/dsh-mobile/backups/console-<最新的>.db.gz > $T/restored.db
   PORT=18799 HOST=127.0.0.1 PLATFORM_ENABLED=1 PLATFORM_DB_PATH=$T/restored.db \
-    PLATFORM_SESSION_SECRET=0123456789abcdef0123456789abcdef PLATFORM_OIDC_CLIENT_SECRET=x \
+    PLATFORM_OIDC_CLIENT_SECRET=x \
     /opt/dsh-mobile/dsh-relay      # 另一个端口起一份，确认 /health 通、面板能开
   ```
 
 ## 自动更新
 
-**出厂是关的。** 从我们发布的包装的那种，安装脚本会把它打开（写进
-`/etc/dsh-relay-update.env`），因为发布渠道只有我们这一条，不打开等于用户永远停在装的
-那一版。关着的时候什么都不会发生，转发一个字都不变。
+**出厂是关的，安装脚本也不替你打开。** 它只写好
+`/etc/dsh-relay-update.env`（`SELF_UPDATE=0`）；要开由部署方改成 `1`，
+并自己安排二进制目录的写权限——服务以 `dsh-relay` 用户跑，那部分仍归 root。
+关着的时候什么都不会发生，转发一个字都不变。
 
 **默认源由包内置**：国内镜像在前、GitHub 上那份清单在后，按顺序试。所以用官方包时只要：
 

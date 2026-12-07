@@ -1,4 +1,5 @@
 // 2026-12-08：新增 TUNNEL_SECRET_AUTOGEN（默认关）：无配置时生成注册密钥写进数据目录（0600）。
+// 2026-12-08：主控回包能改本机准入，主控地址只认 https 或回环，明文公网地址不落地。
 //! 环境变量配置：隧道宿主45秒先判死，中转默认60秒清理未响应连接。
 //!
 //! 对齐 Node 版 `lib/config.js`：所有可调项都走「越界直接报错、不 clamp」。一个手滑的
@@ -7,6 +8,44 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+
+/// 主控地址能不能落地：只认 https，或 http 但指向本机回环。
+///
+/// 被控端每几分钟向主控报到一次，并**无条件把 200 回包里的 `admissionMode` 写进本机**。
+/// 主控地址若是明文公网 HTTP，路径上任何人都能回一个 `{"admissionMode":"open"}` 把这台
+/// 中转的准入改成全开，再从面板上锁死本地配置——所以明文只留回环（本机/容器内自建主控，
+/// 没有中间人），其余必须 https。老部署里用公网明文主控的，这次起不再落地：宁可不上报，
+/// 也不能把准入开关交出去。
+///
+/// 不引 URL 解析依赖：只取 scheme 与 authority，其余交给标准库的 `IpAddr`。
+pub fn master_url_is_secure(raw: &str) -> bool {
+    let mut parts = raw.splitn(2, "://");
+    let scheme = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = match parts.next() {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => return false,
+    };
+    if scheme == "https" {
+        return true;
+    }
+    if scheme != "http" {
+        return false;
+    }
+    let authority = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        // `[::1]:8700`：方括号里是 IPv6 字面量。
+        inner.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
 
 /// 自动生成的注册密钥文件名。权限 0600，只给本机部署方读。
 const REGISTER_SECRET_FILE: &str = "tunnel-register-secret";

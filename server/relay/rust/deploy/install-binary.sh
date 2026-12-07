@@ -1,4 +1,5 @@
 #!/bin/sh
+# 安全修复：服务降权到 dsh-relay 用户，只有 data/ 与 logs/ 归它；自动更新默认关。
 # 装一台中转，**不编译**：从更新源取编译好的静态包，校验和过了才装。
 #
 # 用法（root）：
@@ -17,6 +18,7 @@ set -eu
 
 APP_DIR=/opt/dsh-relay
 SERVICE=dsh-relay
+RUN_USER=dsh-relay
 PORT=18788
 HOST=127.0.0.1
 ENV_FILE=/etc/dsh-relay-update.env
@@ -32,6 +34,16 @@ die() { printf '\033[1;31m错误：%s\033[0m\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "请用 root 运行（要写 $APP_DIR 与 systemd 单元）"
 command -v curl >/dev/null 2>&1 || die "要 curl（下载清单与二进制）"
 command -v systemctl >/dev/null 2>&1 || die "没有 systemd。Alpine / OpenRC 那套见 \$APP_DIR/deploy/openrc/（README 的「Alpine」一节）"
+
+# 服务不跑 root：端口由同机 nginx 反代到 127.0.0.1，进程自己不需要特权。
+if ! id -u "$RUN_USER" >/dev/null 2>&1; then
+    say "创建系统用户 $RUN_USER"
+    if command -v useradd >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin "$RUN_USER"
+    else
+        adduser -S -D -H -s /sbin/nologin "$RUN_USER"
+    fi
+fi
 
 # ── 架构 ───────────────────────────────────────────────────────
 case "$(uname -m)" in
@@ -100,6 +112,10 @@ echo "  $reported"
 
 # ── 装 ────────────────────────────────────────────────────────
 install -d "$APP_DIR"/logs "$APP_DIR"/data "$APP_DIR"/deploy
+# 只把运行时要写的地方交给它。二进制与 deploy/ 仍是 root 所有：
+# 降权后的进程改不动自己的程序和发布件。
+chown -R "$RUN_USER":"$RUN_USER" "$APP_DIR"/logs "$APP_DIR"/data
+chmod 750 "$APP_DIR"/logs "$APP_DIR"/data
 if [ -f "$APP_DIR/dsh-relay" ]; then
     say "已经有装过的版本，先停服务再覆盖（运行中覆盖会撞 Text file busy）"
     systemctl stop "$SERVICE" 2>/dev/null || true
@@ -107,28 +123,34 @@ fi
 install -m 0755 "$TMP/dsh-relay" "$APP_DIR/dsh-relay"
 install -m 0755 "$(dirname "$0")/logrotate.d-dsh-relay" "$APP_DIR/deploy/logrotate.d-dsh-relay" 2>/dev/null || true
 
-# 自动更新：装的时候就把开关打开，否则用户永远停在装的那一版，要自己盯更新。
+# 自动更新默认关：服务以非 root 运行，换二进制要写 $APP_DIR，而那里归 root。
+# 要开由部署方显式决定，并自己安排二进制目录的写权限。
 # 单独一个 env 文件、已经存在就不动 —— 重装不能把用户改过的源冲掉
 # （这条是 install.sh 那边踩出来的：整份重写单元文件会把 PLATFORM_* 全部抹掉）。
 if [ ! -f "$ENV_FILE" ]; then
     umask 077
     cat >"$ENV_FILE" <<ENV
-# 自动更新。想关掉就删掉 SELF_UPDATE，或整份删掉本文件。
-SELF_UPDATE=1
+# 自动更新默认关。要开改成 SELF_UPDATE=1，并确保 $APP_DIR 对 $RUN_USER 可写。
+SELF_UPDATE=0
 # 更新源，按顺序试。换成你自己的静态目录（下面要能取到 latest.json）。
 SELF_UPDATE_SOURCE=$SOURCES
 ENV
-    say "已写 $ENV_FILE（自动更新开着）"
+    say "已写 $ENV_FILE（自动更新默认关）"
 else
     say "保留已有的 $ENV_FILE"
 fi
 
-# 已有的单元文件不归我们改。没引用那个 env 文件的话，开关写了也不会生效——说出来，
-# 别让人以为「自动更新开着」。
-if [ -f "/etc/systemd/system/$SERVICE.service" ] \
-    && ! grep -q "$ENV_FILE" "/etc/systemd/system/$SERVICE.service"; then
-    say "注意：现有单元没引用 $ENV_FILE，自动更新不会生效"
-    echo "  在 [Service] 里加一行 EnvironmentFile=-$ENV_FILE，再 systemctl daemon-reload" >&2
+# 已有的单元文件不归我们改。缺了 env 引用或还在 root 跑，都说出来，
+# 别让人以为改动已经生效。
+if [ -f "/etc/systemd/system/$SERVICE.service" ]; then
+    if ! grep -q "$ENV_FILE" "/etc/systemd/system/$SERVICE.service"; then
+        say "注意：现有单元没引用 $ENV_FILE，自动更新不会生效"
+        echo "  在 [Service] 里加一行 EnvironmentFile=-$ENV_FILE，再 systemctl daemon-reload" >&2
+    fi
+    if ! grep -q "^User=" "/etc/systemd/system/$SERVICE.service"; then
+        say "注意：现有单元没设 User=，服务仍以 root 运行"
+        echo "  在 [Service] 里加 User=$RUN_USER 与 Group=$RUN_USER，再 systemctl daemon-reload" >&2
+    fi
 fi
 
 if [ ! -f "/etc/systemd/system/$SERVICE.service" ]; then
@@ -140,6 +162,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=$RUN_USER
+Group=$RUN_USER
 WorkingDirectory=$APP_DIR
 Environment=HOST=$HOST
 Environment=PORT=$PORT
@@ -186,9 +210,9 @@ cat <<EOF
   然后 curl https://your-domain.example/healthz 应当回 ok，
   宿主的插件里把中转地址填成那个域名，手机扫码即可。
 
-自动更新：已开（每 24 小时查一次，源在 $ENV_FILE 里）。
-          以后有新版本会自己下载、试跑、替换、重启；起不来会自动回滚到上一版。
-          查升级情况：$APP_DIR/logs/relay.log 里搜「自动更新」。
+自动更新：默认关（$ENV_FILE 里 SELF_UPDATE=0）。要开自己改成 1；服务以 $RUN_USER 运行，换二进制需要写 $APP_DIR，权限自己安排。
+          开了以后每 24 小时查一次，源在 $ENV_FILE 里，起不来会自动回滚到上一版。
+          运行用户：$RUN_USER（只有 data/ 与 logs/ 归它）
 
 日志：$APP_DIR/logs/relay.log
 二进制：$APP_DIR/dsh-relay

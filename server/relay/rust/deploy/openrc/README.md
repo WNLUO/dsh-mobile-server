@@ -1,6 +1,6 @@
 # Alpine 3.20 / OpenRC 部署件（无 systemd 的机器用这套）。
 #
-# 已验证的机器：47.108.201.215（Alpine 3.20.9，OpenRC 0.54）。
+# 已验证的机器：Alpine 主机（Alpine 3.20.9，OpenRC 0.54）。
 #
 #   dsh-relay.initd         → /etc/init.d/dsh-relay        (0755)
 #   dsh-relay.confd         → /etc/conf.d/dsh-relay        (0644)

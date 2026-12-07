@@ -1,4 +1,5 @@
 // 2026-12-08：OTA 发布分派把来源 peer 交给发布处理，用于发布审计记录来源 IP。
+// 2026-12-08：凭据原文提取改为 crate 可见，供 SSE 每设备配额按同一口径算摘要。
 // OTA只对通过鉴权的publish读包体，无效子路径立即结束请求。
 // 列表镜像资格在入口按路径、读操作和 fresh 筛选，转发层只消费已筛选的兜底。
 // 控制面禁缓存；OTA 固定句柄分块读取并支持范围与现有发布摘要重验。
@@ -422,7 +423,7 @@ pub async fn respond_json(
 /// **不看前缀、不看形状**：每设备凭据本身就是一段任意 Bearer
 /// （`<instanceId>.<exp>.<random>`），按 `dshc_` 筛会把新配对之后的镜像读整片挡住。
 /// 中转只把原文算 sha256 去对宿主推上来的摘要，既看不到凭据原文，也不持有任何签名密钥。
-fn presented_credentials(head: &RequestHead) -> Vec<String> {
+pub(crate) fn presented_credentials(head: &RequestHead) -> Vec<String> {
     let mut presented: Vec<String> = Vec::new();
     if let Some(raw) = head.header("x-dsh-device-credential") {
         let value = raw.trim();

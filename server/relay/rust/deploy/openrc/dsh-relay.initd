@@ -1,10 +1,13 @@
 #!/sbin/openrc-run
+# 安全修复：服务降权到 dsh-relay 用户，不跑 root。
 # DSH Mobile 中转（纯转发）的 OpenRC 服务。
 #
 # 装法（Alpine / OpenRC）：
 #   install -m 0755 dsh-relay.initd /etc/init.d/dsh-relay
 #   install -m 0644 dsh-relay.confd /etc/conf.d/dsh-relay
 #   install -m 0600 dsh-relay.env  /etc/dsh-relay.env   # 按需改 HOST/PORT/开关
+#   adduser -S -D -H -s /sbin/nologin dsh-relay   # 服务不跑 root
+#   chown -R dsh-relay:dsh-relay /opt/dsh-relay/logs /opt/dsh-relay/data
 #   rc-update add dsh-relay default && rc-service dsh-relay start
 #
 # 「退出即拉起」由 supervise-daemon 负责：自动更新换完二进制会自己退出，下一次拉起就是
@@ -16,6 +19,7 @@ description="DSH Mobile relay (Rust, pure forwarding behind nginx)"
 
 command="/opt/dsh-relay/dsh-relay"
 command_args=""
+command_user="dsh-relay:dsh-relay"
 directory="/opt/dsh-relay"
 pidfile="/run/dsh-relay.pid"
 

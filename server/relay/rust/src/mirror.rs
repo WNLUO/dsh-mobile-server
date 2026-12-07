@@ -1,4 +1,5 @@
 // 2026-12-08：清单值允许是字符串或只带 env 的信封对象——原样存、原样回，不再因此丢整帧。
+// 2026-12-08：同步帧正文被拒时摘要照旧落地；sha256_hex 供 SSE 每设备配额复用。
 //! 保存宿主列表镜像，在离线、等头超时或上游 5xx 时按原有凭据规则提供旧列表。
 //!
 //! 中转原本是纯转发：宿主那条隧道不在，手机上来的读就只有一句 503，侧栏空着、什么都
@@ -308,6 +309,24 @@ pub fn remember(instance_id: &str, payload: &[u8]) -> bool {
     remember_with(instance_id, payload, crate::config().mirror_cache)
 }
 
+/// 正文被拒时，只把这一帧带来的凭据摘要换进已有条目，正文与其元数据一律不动。
+///
+/// 撤销必须与正文接收解耦：宿主把某台设备的摘要移出 creds 后，哪怕紧跟着推来的正文
+/// 是半份/超限被拒，旧条目也不能继续留着那台设备的摘要——否则宿主离线时它照样能读
+/// 旧清单。只改摘要字段，并同步修正字节账；账本里还没有这一台时就什么都不做
+/// （没接过正文，不凭空造一份只有摘要的空壳）。
+fn refresh_creds_only(key: &str, value: &serde_json::Value) {
+    let creds = creds_of(value);
+    let mut ledger = store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = ledger.map.get_mut(key) else {
+        return;
+    };
+    let before = entry_bytes(key, entry);
+    entry.creds = creds;
+    let after = entry_bytes(key, entry);
+    ledger.bytes = ledger.bytes.saturating_sub(before).saturating_add(after);
+}
+
 /// `keep_bodies = false` 时只留凭据摘要与时间戳，不留两份清单正文。
 ///
 /// 纯转发的部署（`MIRROR_CACHE=0`）本来就不提供离线兜底，正文存进来一次都不会被读到，
@@ -324,6 +343,10 @@ fn remember_with(instance_id: &str, payload: &[u8], keep_bodies: bool) -> bool {
     if value.get("kind").and_then(|v| v.as_str()) != Some("sync") {
         return false;
     }
+    // 从这一行起：帧已确认是同步帧。摘要更新与正文能否接收是两件事——撤销必须立即
+    // 生效，不能被一份半截/超限的正文冻住（否则宿主离线时被吊销的设备仍读得到旧清单）。
+    // 下面每个正文拒绝分支都先把 creds 换进已有条目再返回 false。
+    //
     // 两份清单都必须自报成功。宿主那边的空清单守卫已经拦过一轮，这里再判一次是因为
     // 「畸形/半份」一旦落进来，手机看到的就是一份权威的空侧栏，而且比 503 更难查。
     //
@@ -333,15 +356,18 @@ fn remember_with(instance_id: &str, payload: &[u8], keep_bodies: bool) -> bool {
         value.get("sessions").filter(|v| accepts_list(v)),
         value.get("workspaces").filter(|v| accepts_list(v)),
     ) else {
+        refresh_creds_only(key, &value);
         return false;
     };
     let (sessions_body, workspaces_body) = if keep_bodies {
         let (Ok(sessions_body), Ok(workspaces_body)) =
             (serde_json::to_string(sessions), serde_json::to_string(workspaces))
         else {
+            refresh_creds_only(key, &value);
             return false;
         };
         if sessions_body.len() + workspaces_body.len() > MAX_ENTRY_BYTES {
+            refresh_creds_only(key, &value);
             return false;
         }
         (sessions_body, workspaces_body)
@@ -555,7 +581,8 @@ pub(crate) fn creds_allow(creds: &[(String, i64)], credentials: &[String], now_m
 }
 
 /// 凭据原文的 sha256（小写十六进制）。与宿主推上来的摘要同一个算法、同一种写法。
-fn sha256_hex(raw: &str) -> String {
+/// `pub(crate)` 供 SSE 每设备配额用同一口径算键，原文不落内存。
+pub(crate) fn sha256_hex(raw: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
     hasher
@@ -903,11 +930,18 @@ mod tests {
         ));
         assert!(!remember(
             instance,
-            serde_json::json!({ "kind": "sync", "sessions": { "ok": false } })
+            serde_json::json!({
+                "kind": "sync",
+                "sessions": { "ok": false },
+                "creds": [{ "hash": sha256_hex("cred_new") }],
+            })
                 .to_string()
                 .as_bytes()
         ));
-        let body = lookup(instance, ListKind::Sessions, "", &presented(&["cred_live"])).expect("still there");
+        // 坏推送虽被拒，凭据摘要还是换成了这一帧带来的那份：被移除的设备读不到旧清单了。
+        assert_eq!(lookup(instance, ListKind::Sessions, "", &presented(&["cred_live"])), None);
+        // 正文仍是上一份好副本，换进来的新凭据能读到它。
+        let body = lookup(instance, ListKind::Sessions, "", &presented(&["cred_new"])).expect("new digest reads the old body");
         assert!(body.contains("\"revision\":\"aaa\""));
     }
 

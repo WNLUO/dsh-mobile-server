@@ -1,4 +1,5 @@
 // 2026-12-08：注册回执加 tunnelAuth（secret / none），把「这次连接校验过没有」告诉宿主。
+// 2026-12-08：WS 显式限帧、实例号限长、在线隧道数设上限；握手准入带上设备标识。
 //! 接入宿主隧道，协商有界 blob 上传并桥接保序的手机 WebSocket 流。
 //!
 //! 两条 WS 路径：
@@ -19,7 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
@@ -37,6 +38,16 @@ type WsReader = BufReader<TcpStream>;
 
 /// 累计有多少条隧道「连上但始终没自报家门」。给 `/status` 看趋势。
 static UNREGISTERED_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// 注册帧实例号的长度上限（字节）。真实实例号是 8 或 32 位十六进制，128 只是防滥用：
+/// 实例号会被迁移台账、插件版本台账、镜像账本和日志长期持有，不设上限时一个 8MB 串
+/// 会被这几处一起留下。
+const MAX_INSTANCE_ID_BYTES: usize = 128;
+
+/// 同时在线的隧道（宿主）数上限。配置里没有同类项，但镜像账本按 `MAX_INSTANCES`
+/// （65536）定过一台中转的实例规模，这里对齐同一个量级：公开中转实测 4400 多台在线，
+/// 定小了会把真宿主挡在门外，65536 既是保守值又不破坏现网。
+const MAX_ONLINE_TUNNELS: usize = 65_536;
 
 pub fn unregistered_timeouts() -> u64 {
     UNREGISTERED_TIMEOUTS.load(Ordering::Relaxed)
@@ -117,7 +128,19 @@ async fn upgrade(reader: WsReader, head: &RequestHead) -> Option<WebSocketStream
     let pending = reader.buffer().to_vec();
     let stream = reader.into_inner();
     let prefixed = PrefixedStream::new(pending, stream);
-    Some(WebSocketStream::from_raw_socket(prefixed, Role::Server, None).await)
+    // 不显式设上限时 tungstenite 默认单条消息 64MiB：一条恶意/失控的宿主帧就能让中转
+    // 在解帧前先吞下 64MiB。这里对齐中转自己的两道上限取较大者——单帧和单条消息都得装得下
+    // 最大的合法 blobPut（MAX_BLOB_BYTES 已由 config.check_limits 校验能进一帧）。
+    let ws_config = {
+        let config = crate::config();
+        let limit = config.max_frame_bytes.max(config.max_ws_message_bytes);
+        WebSocketConfig {
+            max_message_size: Some(limit),
+            max_frame_size: Some(limit),
+            ..Default::default()
+        }
+    };
+    Some(WebSocketStream::from_raw_socket(prefixed, Role::Server, Some(ws_config)).await)
 }
 
 /// RFC 6455 的 `Sec-WebSocket-Accept`：base64(sha1(key + GUID))。
@@ -231,7 +254,11 @@ pub async fn accept_tunnel(
     // access log，等于把码写进日志。
     if let Some(console) = crate::console() {
         let license = head.header("x-dsh-license").unwrap_or_default();
-        if let Err(reason) = console.check_admission(license) {
+        let device_id = head
+            .header("x-dsh-device")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        if let Err(reason) = console.check_admission(license, device_id) {
             log(format!("tunnel rejected at handshake: {reason}"));
             let mut reader = reader;
             let body = format!(r#"{{"ok":false,"error":"{reason}"}}"#);
@@ -402,7 +429,7 @@ pub async fn accept_tunnel(
                     // 握手阶段已经判过一轮（那条对所有客户端生效）；这里再判一次是为了
                     // 「租期中途被吊销」：连上之后把码吊销掉，宿主的重连会被握手挡住，
                     // 而已经在跑的这条也会在下次注册时被踢掉。
-                    if let Err(reason) = console.check_admission(license) {
+                    if let Err(reason) = console.check_admission(license, None) {
                         // 拒绝时**不能回 `registered`**：宿主那半边只看帧类型、不看内容，
                         // 回了它就会当成「连上了」。所以发一条 wsError 说明原因，然后直接断开。
                         log(format!("tunnel rejected: {reason}"));
@@ -423,6 +450,22 @@ pub async fn accept_tunnel(
                     .unwrap_or_default()
                     .trim()
                     .to_string();
+                // 长度上限：实例号会被多处长期持有（迁移台账、插件版本台账、镜像账本、
+                // 日志），不设上限时一条 8MB 的自报串会在登记前就被这几处接住。超了直接
+                // 回 wsError 再断——和密钥/版本拒绝同一套收尾，等这一帧真写出去再断。
+                if instance_id.len() > MAX_INSTANCE_ID_BYTES {
+                    log(format!(
+                        "tunnel rejected: instance id too long ({} > {MAX_INSTANCE_ID_BYTES} bytes)",
+                        instance_id.len()
+                    ));
+                    tunnel.send_json(
+                        t::WS_ERROR,
+                        0,
+                        r#"{"code":"instance_id_too_long","message":"instance id too long"}"#,
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    break 'tunnel Some("instance id too long".to_string());
+                }
                 // 注册密钥：配了就必须对上，否则任何人自报一个 instanceId 就能顶掉真宿主、
                 // 把那个实例的手机请求（含凭据头）全收走。没配就维持原样放行，自建中转按需开启。
                 let expected_secret = crate::config().tunnel_register_secret.clone();
@@ -525,6 +568,23 @@ pub async fn accept_tunnel(
                     // 自报家门时改标签：收尾日志里要的是这条连接的身份，不是最后一次的。
                     if instance_label == "unregistered" {
                         instance_label = instance_id.clone();
+                    }
+                    // 在线台数上限：只拦「新实例」。已经占槽的实例是它自己重连（替换旧
+                    // 连接），不增加台数，必须照旧放行，否则满载时所有宿主都重连不上。
+                    if slot.get_for(&instance_id).is_none()
+                        && slot.online_count() >= MAX_ONLINE_TUNNELS
+                    {
+                        log(format!(
+                            "tunnel rejected: too many online tunnels ({})",
+                            slot.online_count()
+                        ));
+                        tunnel.send_json(
+                            t::WS_ERROR,
+                            0,
+                            r#"{"code":"too_many_tunnels","message":"relay tunnel limit reached"}"#,
+                        );
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        break 'tunnel Some("too many online tunnels".to_string());
                     }
                     if let Some(previous) = slot.register(&instance_id, tunnel.clone()) {
                         // 同一台机器的重连：新连接直接赢，把旧的收掉。

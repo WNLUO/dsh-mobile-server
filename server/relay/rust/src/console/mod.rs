@@ -26,8 +26,13 @@ use crate::store::{normalize_license_code, Store};
 use config::ConsoleConfig;
 use oidc::OidcClient;
 
+// 安全修复：准入校验认设备绑定，登录 state 与浏览器 cookie 绑定。
+
 /// 构建指纹。每次发布改这一行，`/config` 会把它带出来——用来确认线上跑的是哪一份。
 pub const BUILD_ID: &str = "2026-10-17-mobile-status";
+
+/// 登录事务的绑定 cookie。值固定为 state 的摘要，不回传 state 本身。
+const LOGIN_BINDING_COOKIE: &str = "dsh_platform_login_state";
 
 /// 一次控制台请求的应答。
 pub struct ConsoleResponse {
@@ -149,19 +154,23 @@ impl Console {
             || pathname.starts_with(&format!("{}/", self.config.web_prefix))
     }
 
-    fn cookie_value(&self, headers: &[(String, String)]) -> Option<String> {
+    fn header_cookie_value(headers: &[(String, String)], name: &str) -> Option<String> {
         let raw = headers
             .iter()
             .find(|(k, _)| k == "cookie")
             .map(|(_, v)| v.as_str())?;
         for pair in raw.split(';') {
             if let Some((key, value)) = pair.trim().split_once('=') {
-                if key == self.config.session_cookie {
+                if key == name {
                     return Some(value.to_string());
                 }
             }
         }
         None
+    }
+
+    fn cookie_value(&self, headers: &[(String, String)]) -> Option<String> {
+        Self::header_cookie_value(headers, &self.config.session_cookie)
     }
 
     /// 当前登录用户；没登录返回 None。
@@ -225,7 +234,7 @@ impl Console {
                 }),
             ),
             ("GET", "/auth/login") => self.login(query).await,
-            ("GET", "/auth/callback") => self.callback(query).await,
+            ("GET", "/auth/callback") => self.callback(query, headers).await,
             ("POST", "/auth/logout") => self.logout(headers),
             ("GET", "/me") => match self.current_user(headers) {
                 Some(user) => ConsoleResponse::json(200, json!({ "ok": true, "user": user })),
@@ -687,12 +696,18 @@ impl Console {
         // 超长或含控制字符的 next 直接丢弃，退回首页——别把它存进库、更别拼进跳转。
         let next = safe_next_path(&next).unwrap_or_else(|| "/".to_string());
         self.store.save_login_state(&state, &nonce, &pkce.verifier, &next, self.config.oidc_state_ttl_seconds);
+        // state 的摘要绑在浏览器 cookie 上：别人塞给受害者的 state 不能拿来做登录 CSRF。
+        let binding = self.login_binding_cookie(&state, self.config.oidc_state_ttl_seconds);
         match self
             .oidc
             .authorize_url(&state, &nonce, &pkce.challenge)
             .await
         {
-            Ok(url) => ConsoleResponse::redirect_to(&url),
+            Ok(url) => {
+                let mut response = ConsoleResponse::redirect_to(&url);
+                response.set_cookie = Some(binding);
+                response
+            }
             Err(error) => ConsoleResponse::json(
                 502,
                 json!({ "ok": false, "error": format!("登录系统不可用：{error}") }),
@@ -701,10 +716,16 @@ impl Console {
     }
 
     /// 登录回调：换 token → 取 userinfo → 落用户与会话 → 种 cookie → 跳回面板。
-    async fn callback(&self, query: &str) -> ConsoleResponse {
+    async fn callback(&self, query: &str, headers: &[(String, String)]) -> ConsoleResponse {
         let Some(state) = oidc::query_param(query, "state") else {
             return ConsoleResponse::json(400, json!({ "ok": false, "error": "missing state" }));
         };
+        // 只认登录入口在同一浏览器写下的摘要。判在 take_login_state / error 分支之前：
+        // 对不上就当场退回，外人连这条事务都碰不到。
+        let expected = oidc::sha256_hex(&state);
+        if Self::header_cookie_value(headers, LOGIN_BINDING_COOKIE).as_deref() != Some(expected.as_str()) {
+            return ConsoleResponse::json(400, json!({ "ok": false, "error": "login state does not match this browser" }));
+        }
         if let Some(error) = oidc::query_param(query, "error") {
             self.store.finish_login_state(&state);
             return Self::callback_error(&format!("登录被拒绝：{error}"));
@@ -780,10 +801,17 @@ impl Console {
         ConsoleResponse::json(200, json!({ "ok": false, "error": message }))
     }
 
-    fn session_cookie(&self, token: &str, max_age: i64) -> String {
-        format!("{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
-            self.config.session_cookie, token, max_age,
+    fn cookie_string(&self, name: &str, value: &str, max_age: i64) -> String {
+        format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
             if self.config.secure_cookie() { "; Secure" } else { "" })
+    }
+
+    fn session_cookie(&self, token: &str, max_age: i64) -> String {
+        self.cookie_string(&self.config.session_cookie, token, max_age)
+    }
+
+    fn login_binding_cookie(&self, state: &str, max_age: i64) -> String {
+        self.cookie_string(LOGIN_BINDING_COOKIE, &oidc::sha256_hex(state), max_age)
     }
 
     fn logout(&self, headers: &[(String, String)]) -> ConsoleResponse {
@@ -803,9 +831,10 @@ impl Console {
 
     /// 准入校验：隧道接入前问一句「这台宿主能不能连」。
     ///
-    /// 开放模式一律放行；限制模式要求带上有效授权码。**只看码本身**，
-    /// 不碰配对码与设备凭证——那些是宿主管的。
-    pub fn check_admission(&self, license_code: &str) -> Result<(), String> {
+    /// 开放模式一律放行；限制模式要求带上有效授权码。码绑了设备时还要看这一台
+    /// 是不是 active——否则一个码能被无限台宿主共用，也没法单独收回某一台。
+    /// 没绑设备的码保持原样，老部署不受影响。
+    pub fn check_admission(&self, license_code: &str, device_id: Option<&str>) -> Result<(), String> {
         if self.admission_mode() != "restricted" {
             return Ok(());
         }
@@ -813,11 +842,20 @@ impl Console {
             return Err("this relay requires a license code".into());
         }
         let code = normalize_license_code(license_code);
-        match self.store.find_license_by_code(&code) {
-            Some(license) if license.status == "active" => Ok(()),
-            Some(_) => Err("license revoked".into()),
-            None => Err("invalid license code".into()),
+        let Some(license) = self.store.find_license_by_code(&code) else {
+            return Err("invalid license code".into());
+        };
+        if license.status != "active" {
+            return Err("license revoked".into());
         }
+        let device_id = device_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(device_id) = device_id {
+            match self.store.find_device(&license.id, device_id) {
+                Some(device) if device.status == "active" => {}
+                _ => return Err("device not bound".into()),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -989,7 +1027,7 @@ mod tests {
         let console = console();
         assert_eq!(console.admission_mode(), "open");
         // 开放模式下没码也放行——这是升级平滑的关键。
-        assert!(console.check_admission("").is_ok());
+        assert!(console.check_admission("", None).is_ok());
     }
 
     #[test]
@@ -1000,16 +1038,16 @@ mod tests {
         console.store.set_setting("admission_mode", "restricted").unwrap();
 
         // 没码：拒绝
-        assert!(console.check_admission("").is_err());
+        assert!(console.check_admission("", None).is_err());
         // 错码：拒绝
-        assert!(console.check_admission("DSH-AAAA-BBBB-CCCC-DDDD").is_err());
+        assert!(console.check_admission("DSH-AAAA-BBBB-CCCC-DDDD", None).is_err());
         // 正确码：放行，大小写与空白都要能吃
         let lower = license.code.to_lowercase();
-        assert!(console.check_admission(&format!("  {lower}  ")).is_ok());
+        assert!(console.check_admission(&format!("  {lower}  "), None).is_ok());
 
         // 吊销之后立刻失效
         console.store.set_license_status(&license.id, "revoked").unwrap();
-        assert!(console.check_admission(&license.code).is_err());
+        assert!(console.check_admission(&license.code, None).is_err());
     }
 
     #[test]
@@ -1187,8 +1225,14 @@ mod tests {
         config.license_rate_limit = 100;
         let console = Console::new(config).unwrap();
         console.store.save_login_state("replayed", "nonce", "verifier", "/", 600);
+        // 回调现在先认 /auth/login 在同浏览器种下的摘要 cookie，值就是 state 的 sha256。
+        // 不补这一份 cookie，会在绑定校验处直接回 400，根本到不了外呼。
+        let binding = vec![(
+            String::from("cookie"),
+            format!("dsh_platform_login_state={}", oidc::sha256_hex("replayed")),
+        )];
         for attempt in 0..5 {
-            let reply = console.handle_api("GET", "/api/platform/v1/auth/callback", "state=replayed&code=bad", &[], &[], None).await;
+            let reply = console.handle_api("GET", "/api/platform/v1/auth/callback", "state=replayed&code=bad", &binding, &[], None).await;
             assert_eq!(reply.status, if attempt < 3 { 200 } else { 400 });
         }
         assert_eq!(count.load(Ordering::SeqCst), 3, "耗尽 state 后不能再外呼 token 端点");
@@ -1428,7 +1472,7 @@ mod admission_flow {
         };
         console.store.set_setting("admission_mode", "restricted").unwrap();
         assert_eq!(console.admission_mode(), "restricted", "写入后必须读得回 restricted");
-        assert!(console.check_admission("").is_err(), "限制模式下空码必须被拒");
+        assert!(console.check_admission("", None).is_err(), "限制模式下空码必须被拒");
     }
 
 
