@@ -1,4 +1,4 @@
 {
-  "version": "0.1.32",
-  "binaries": {"x86_64":{"url":"https://github.com/WNLUO/dsh-mobile-server/releases/download/rust-v0.1.32/dsh-relay-linux-x86_64","sha256":"4a20e1ea4b08a66188d6c2c9d865437a833d191488bf072e473076c142af3aec"},"aarch64":{"url":"https://github.com/WNLUO/dsh-mobile-server/releases/download/rust-v0.1.32/dsh-relay-linux-aarch64","sha256":"480544fa7295dee80e30dcce4f32beb30621e8b4eed39f151f606834859baf0f"}}
+  "version": "0.1.33",
+  "binaries": {"x86_64":{"url":"https://github.com/WNLUO/dsh-mobile-server/releases/download/rust-v0.1.33/dsh-relay-linux-x86_64","sha256":"a67415166195d106821add9723cf4fb0d48d71907c71b540fda9f016aa4401c6"},"aarch64":{"url":"https://github.com/WNLUO/dsh-mobile-server/releases/download/rust-v0.1.33/dsh-relay-linux-aarch64","sha256":"4877f504178bcd6641d623f54bdb0c76b216889e3d0ddad0a3429a4bdd600d57"}}
 }
