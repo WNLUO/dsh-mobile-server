@@ -1,3 +1,4 @@
+// 2026-12-08：OTA 发布分派把来源 peer 交给发布处理，用于发布审计记录来源 IP。
 // OTA只对通过鉴权的publish读包体，无效子路径立即结束请求。
 // 列表镜像资格在入口按路径、读操作和 fresh 筛选，转发层只消费已筛选的兜底。
 // 控制面禁缓存；OTA 固定句柄分块读取并支持范围与现有发布摘要重验。
@@ -822,6 +823,7 @@ pub async fn handle_owned_path(
                         &console.config,
                         &head.query,
                         &head.headers,
+                        peer,
                         body,
                     ).await,
                     _ => crate::console::ConsoleResponse::text(404, "not found\n"),

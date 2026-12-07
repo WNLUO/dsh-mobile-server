@@ -1,3 +1,4 @@
+// 2026-12-08：OTA 发布记录加可空 signature / key_id 并随 latest 读回；老库按既有探测补列升级。
 // 管理写入返回数据库错误；不存在与重复删除保留独立的幂等语义。
 //! 控制台数据层：身份稳定匹配、有限登录事务与原子设备名额。
 //!
@@ -116,6 +117,10 @@ CREATE TABLE IF NOT EXISTS ota_releases (
   -- 包的 sha256（小写十六进制）。客户端下载后核对：半个包 / 被中间层改过的包在激活前就挡住。
   -- 老库补列时默认为空串，客户端见到空串就不校验（向后兼容）。
   sha256       TEXT NOT NULL DEFAULT '',
+  -- Ed25519 签名的 base64（客户端用内置公钥验）。NULL / 空串＝这条记录没有签名。
+  signature    TEXT,
+  -- 发布方用哪把私钥签的。客户端当前不读，留给换钥与排查。
+  key_id       TEXT,
   created_at   TEXT NOT NULL,
   UNIQUE (platform, channel, version)
 );
@@ -173,6 +178,14 @@ fn ensure_columns(conn: &Connection) {
         (
             "SELECT sha256 FROM ota_releases LIMIT 1",
             "ALTER TABLE ota_releases ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "SELECT signature FROM ota_releases LIMIT 1",
+            "ALTER TABLE ota_releases ADD COLUMN signature TEXT",
+        ),
+        (
+            "SELECT key_id FROM ota_releases LIMIT 1",
+            "ALTER TABLE ota_releases ADD COLUMN key_id TEXT",
         ),
     ] {
         if conn.prepare(probe).is_err() {
@@ -934,6 +947,9 @@ impl Store {
     // 独立文件路径、大小与摘要，外部下载 URL 仍按版本号查索引。
 
     /// 登记一个包，并让它成为该平台/渠道的最新版。
+    ///
+    /// `signature` / `key_id` 可空：没带签名的发布照旧成功（老发布流程不能断），
+    /// 重发同一版本时整条覆盖，不带签名的重发会把旧签名清掉——包换了，签名必须跟着换。
     pub fn put_ota_release(
         &self,
         platform: &str,
@@ -942,13 +958,16 @@ impl Store {
         package_path: &str,
         size: i64,
         sha256: &str,
+        signature: Option<&str>,
+        key_id: Option<&str>,
     ) -> Result<(), String> {
         self.lock().execute(
-            "INSERT INTO ota_releases (id, platform, channel, version, package_path, size, sha256, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO ota_releases (id, platform, channel, version, package_path, size, sha256, signature, key_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(platform, channel, version) DO UPDATE SET
                package_path = excluded.package_path, size = excluded.size,
-               sha256 = excluded.sha256, created_at = excluded.created_at",
+               sha256 = excluded.sha256, signature = excluded.signature,
+               key_id = excluded.key_id, created_at = excluded.created_at",
             params![
                 uuid::Uuid::new_v4().to_string(),
                 platform,
@@ -957,6 +976,8 @@ impl Store {
                 package_path,
                 size,
                 sha256,
+                signature,
+                key_id,
                 now_iso()
             ],
         ).map(|_| ()).map_err(|error| format!("登记 OTA 版本失败: {error}"))
@@ -1167,6 +1188,13 @@ pub struct OtaRelease {
     pub size: i64,
     #[serde(default)]
     pub sha256: String,
+    /// 发布方对 `version / platform / channel / sha256 / packageUrl` 的 Ed25519 签名
+    /// （base64）。中转只存与转发，**不校验**——它没有公钥也不该有。
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// 签名所用的密钥标识；客户端当前不读。
+    #[serde(default, rename = "keyId")]
+    pub key_id: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: String,
 }
@@ -1180,6 +1208,8 @@ fn map_ota(row: &rusqlite::Row<'_>) -> rusqlite::Result<OtaRelease> {
         package_path: row.get("package_path")?,
         size: row.get("size")?,
         sha256: row.get("sha256")?,
+        signature: row.get("signature")?,
+        key_id: row.get("key_id")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -1438,7 +1468,7 @@ mod tests {
         let headers = vec![("authorization".into(), "Bearer tok".into())];
         let original = vec![0x1f, 0x8b, 7, 8, 9];
         let published = crate::console::ota::handle_publish(
-            &store, &config, "platform=darwin&version=1.0.0", &headers, original.clone(),
+            &store, &config, "platform=darwin&version=1.0.0", &headers, None, original.clone(),
         ).await;
         assert_eq!(published.status, 200);
         let previous = store.latest_for_exact("darwin", "stable", "1.0.0").unwrap();
@@ -1447,7 +1477,7 @@ mod tests {
         store.lock().execute_batch("PRAGMA query_only = ON").unwrap();
         let version = if replace_same_version { "1.0.0" } else { "1.0.1" };
         let failed = crate::console::ota::handle_publish(
-            &store, &config, &format!("platform=darwin&version={version}"), &headers, vec![0x1f, 0x8b, 1, 2],
+            &store, &config, &format!("platform=darwin&version={version}"), &headers, None, vec![0x1f, 0x8b, 1, 2],
         ).await;
         assert_eq!(failed.status, 500, "数据库写失败不能报告发布成功");
         let error: serde_json::Value = serde_json::from_slice(&failed.body).unwrap();
@@ -1696,6 +1726,64 @@ mod tests {
         assert!(store.set_desired_mode("n-old", Some("restricted")).unwrap());
         assert_eq!(store.desired_mode_of("n-old"), "restricted");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 发布成功要留一条审计：谁（控制面 token 持有者）、哪个版本、带没带签名。
+    #[tokio::test]
+    async fn ota_publish_records_an_audit_entry() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("dsh-ota-audit-{}", uuid::Uuid::new_v4()));
+        let mut config = crate::console::config::ConsoleConfig::from_env();
+        config.ota_root = root.to_string_lossy().into();
+        config.ota_control_token = "tok".into();
+        let headers = vec![("authorization".into(), "Bearer tok".into())];
+        let published = crate::console::ota::handle_publish(
+            &store, &config, "platform=darwin&channel=stable&version=2.0.0&signature=c2ln", &headers, None, vec![0x1f, 0x8b, 3],
+        ).await;
+        assert_eq!(published.status, 200);
+        let (actor, target, detail): (Option<String>, String, String) = store.lock().query_row(
+            "SELECT actor_id, target, detail FROM audit_logs WHERE action = 'ota.publish'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(actor.as_deref(), Some("ota-control"));
+        assert_eq!(target, "darwin/stable/2.0.0");
+        assert!(detail.contains("signature=present"), "{detail}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 老库的 OTA 表没有 signature / key_id：打开时补列，老行的签名读出来是 None——
+    /// 不报错，也不凭空编一个签名。
+    #[test]
+    fn old_ota_table_gains_signature_columns_without_losing_rows() {
+        let dir = std::env::temp_dir().join(format!("dsh-ota-old-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ota_releases (
+                   id TEXT PRIMARY KEY, platform TEXT NOT NULL, channel TEXT NOT NULL,
+                   version TEXT NOT NULL, package_path TEXT NOT NULL,
+                   size INTEGER NOT NULL DEFAULT 0,
+                   sha256 TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                   UNIQUE (platform, channel, version));
+                 INSERT INTO ota_releases (id, platform, channel, version, package_path, size, sha256, created_at)
+                 VALUES ('r-old', 'darwin', 'stable', '0.1.1', '/tmp/old.tar.gz', 7, 'abc', '2026-01-01');",
+            ).unwrap();
+        }
+        let store = Store::open(&path).expect("老库必须能打开");
+        let release = store.latest_ota_release("darwin", "stable").expect("老行还在");
+        assert_eq!(release.version, "0.1.1");
+        assert_eq!(release.signature, None, "老记录没有签名，读成 None 而不是报错");
+        assert_eq!(release.key_id, None);
+        // 补上的列可写：之后带签名重发同一版本能存住。
+        store.put_ota_release("darwin", "stable", "0.1.1", "/tmp/new.tar.gz", 8, "def", Some("c2ln"), Some("k1")).unwrap();
+        let updated = store.latest_ota_release("darwin", "stable").unwrap();
+        assert_eq!(updated.signature.as_deref(), Some("c2ln"));
+        assert_eq!(updated.key_id.as_deref(), Some("k1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

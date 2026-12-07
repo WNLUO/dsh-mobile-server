@@ -1,3 +1,4 @@
+// 2026-12-08：清单值允许是字符串或只带 env 的信封对象——原样存、原样回，不再因此丢整帧。
 //! 保存宿主列表镜像，在离线、等头超时或上游 5xx 时按原有凭据规则提供旧列表。
 //!
 //! 中转原本是纯转发：宿主那条隧道不在，手机上来的读就只有一句 503，侧栏空着、什么都
@@ -325,9 +326,12 @@ fn remember_with(instance_id: &str, payload: &[u8], keep_bodies: bool) -> bool {
     }
     // 两份清单都必须自报成功。宿主那边的空清单守卫已经拦过一轮，这里再判一次是因为
     // 「畸形/半份」一旦落进来，手机看到的就是一份权威的空侧栏，而且比 503 更难查。
+    //
+    // 例外：`env` 信封把正文换成了密文（字符串 base64 或整个对象只带 `env`），中转看不见
+    // `ok`，也不该去解析——原样存、原样回。判据见 `accepts_list`。
     let (Some(sessions), Some(workspaces)) = (
-        value.get("sessions").filter(|v| is_ok(v)),
-        value.get("workspaces").filter(|v| is_ok(v)),
+        value.get("sessions").filter(|v| accepts_list(v)),
+        value.get("workspaces").filter(|v| accepts_list(v)),
     ) else {
         return false;
     };
@@ -617,6 +621,15 @@ fn is_ok(value: &serde_json::Value) -> bool {
     value.get("ok").and_then(|v| v.as_bool()) == Some(true)
 }
 
+/// 这一份清单能不能收：老格式看 `ok`，信封格式原样收。
+///
+/// 字符串＝宿主把正文整份封成了 base64；只带 `env` 的对象＝外层只剩密文、没有明文 `ok`。
+/// 两种情况中转都不解析内容，但也不能因为「读不到 ok」把整帧丢掉——宿主离线时手机就只剩
+/// 这份兜底。别的情况仍按原来的空清单守卫拒收。
+fn accepts_list(value: &serde_json::Value) -> bool {
+    is_ok(value) || value.is_string() || value.get("env").is_some()
+}
+
 fn string_of(value: &serde_json::Value, key: &str) -> String {
     value
         .get(key)
@@ -736,6 +749,37 @@ mod tests {
         assert_eq!(parsed["ok"], serde_json::json!(true));
         assert_eq!(parsed["revision"], serde_json::json!("aaa"));
         assert_eq!(parsed["stale"], serde_json::json!(true));
+    }
+
+    /// 整份正文被信封换成了密文（`{"env":"..."}` 或整份 base64 字符串）时，中转不解析、
+    /// 不改字，原样存原样回。以前值必须是带 `ok` 的对象，这种帧会被整条丢掉。
+    #[test]
+    fn sealed_list_values_pass_through_untouched() {
+        let _guard = test_lock();
+        let instance = "mirror-env-sealed";
+        let frame = serde_json::json!({
+            "kind": "sync",
+            "sessions": { "env": "c2VhbGVkLXNlc3Npb25z" },
+            "workspaces": "c2VhbGVkLXdvcmtzcGFjZXM=",
+            "creds": [{ "hash": sha256_hex("cred_sealed") }],
+        })
+        .to_string()
+        .into_bytes();
+        assert!(remember(instance, &frame), "带 env 的帧必须收得下");
+
+        let body = lookup(instance, ListKind::Sessions, "", &presented(&["cred_sealed"]))
+            .expect("cached body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["env"], "c2VhbGVkLXNlc3Npb25z", "密文一字不能动");
+        assert_eq!(parsed["stale"], serde_json::json!(true));
+
+        let sealed = lookup(instance, ListKind::Workspaces, "", &presented(&["cred_sealed"]))
+            .expect("cached body");
+        assert_eq!(
+            sealed,
+            "\"c2VhbGVkLXdvcmtzcGFjZXM=\"",
+            "整份是字符串时原样回去，不自作主张包一层"
+        );
     }
 
     #[test]

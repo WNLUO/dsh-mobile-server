@@ -1,3 +1,4 @@
+// 2026-12-08：发布记录接收并回传 signature / key_id（中转不校验），发布成功后记一条审计。
 //! 插件 OTA 临时通道：固定句柄分块下载与单段 Range，发布磁盘工作移到阻塞池。
 //!
 //! 正式分发归 npm 插件市场（`dsh-mobile-plugin/lib/shell/updater.js`）；这里只服务
@@ -12,7 +13,8 @@
 //!
 //! 保留发布摘要与客户端包校验，不接运营版的增量发布、多插件矩阵。
 //! 这边是临时救急：把某个版本塞给某台机器。客户端
-//! （`device-ota.js`）只读得到那五个字段（version / platform / channel / packageUrl / sha256）。
+//! （`device-ota.js`）读 version / platform / channel / packageUrl / sha256 / signature
+//! 这几项；签名只存与转发，中转不验。
 //!
 //! 包格式必须与客户端的解包器对得上：tar 里条目以 `package/` 打头，且包含
 //! `package.json` 与 `lib/impl.js`，否则客户端会判「OTA 包结构不完整」。包里还有一份
@@ -92,6 +94,10 @@ pub fn handle_latest(
                     "size": release.size,
                     // 客户端下载后核对；老库/老记录这里是空串，客户端见到空串就跳过校验。
                     "sha256": release.sha256,
+                    // Ed25519 签名的 base64。没有签名就是空串，客户端据此拒装；
+                    // 老记录列是 NULL，读出来同样是空串。
+                    "signature": release.signature.unwrap_or_default(),
+                    "keyId": release.key_id.unwrap_or_default(),
                 }
             }),
         ),
@@ -215,28 +221,42 @@ pub fn authorize_publish(
     Ok(())
 }
 
-/// 接收一个包。请求体就是 tar.gz 本身，平台/渠道/版本走查询串。
+/// 接收一个包。请求体就是 tar.gz 本身，平台/渠道/版本与可选的签名走查询串。
 ///
 /// 鉴权是 Bearer 控制面 token；没配 token 时整个发布接口关闭（下载不受影响）。
+///
+/// 可选查询参数：`signature`（base64，按客户端规范串签出来）与 `key_id`。给了就存，
+/// 没给存空——**没签名的发布照旧成功**，否则老发布流程会断。中转不校验签名。
 pub async fn handle_publish(
     store: &Store,
     config: &ConsoleConfig,
     query: &str,
     headers: &[(String, String)],
+    peer: Option<std::net::SocketAddr>,
     body: Vec<u8>,
 ) -> ConsoleResponse {
     if let Err(response) = authorize_publish(config, headers) { return response; }
+    let ip = crate::headers::client_ip(peer, headers, &crate::config().trusted_proxy_cidrs)
+        .map(|ip| ip.to_string());
     let store = store.clone();
     let config = config.clone();
     let query = query.to_string();
-    tokio::task::spawn_blocking(move || publish_package(&store, &config, &query, &body))
+    tokio::task::spawn_blocking(move || publish_package(&store, &config, &query, ip.as_deref(), &body))
         .await.unwrap_or_else(|_| ConsoleResponse::text(500, "package publish failed\n"))
 }
 
-fn publish_package(store: &Store, config: &ConsoleConfig, query: &str, body: &[u8]) -> ConsoleResponse {
+fn publish_package(
+    store: &Store,
+    config: &ConsoleConfig,
+    query: &str,
+    ip: Option<&str>,
+    body: &[u8],
+) -> ConsoleResponse {
     let platform = platform_of(query);
     let channel = channel_of(query);
     let version = super::oidc::query_param(query, "version").unwrap_or_default();
+    let signature = super::oidc::query_param(query, "signature").filter(|value| !value.is_empty());
+    let key_id = super::oidc::query_param(query, "key_id").filter(|value| !value.is_empty());
     if !safe_segment(&platform) || !safe_segment(&channel) || !valid_version(&version) {
         return ConsoleResponse::json(
             400,
@@ -282,10 +302,25 @@ fn publish_package(store: &Store, config: &ConsoleConfig, query: &str, body: &[u
         &file.to_string_lossy(),
         body.len() as i64,
         &sha256,
+        signature.as_deref(),
+        key_id.as_deref(),
     ) {
         let _ = std::fs::remove_file(&file);
         return ConsoleResponse::json(500, json!({ "ok": false, "error": error }));
     }
+    // 审计：谁（控制面 token 持有者）在什么时候发布了哪个版本。签名验不了，但
+    // 「这条包是谁放进来的」必须留痕。
+    store.audit(
+        Some("ota-control"),
+        "ota.publish",
+        &format!("{platform}/{channel}/{version}"),
+        &format!(
+            "sha256={sha256} signature={} keyId={}",
+            signature.as_deref().map(|_| "present").unwrap_or("none"),
+            key_id.as_deref().unwrap_or(""),
+        ),
+        ip,
+    );
     // 索引已原子切换后才清旧路径；已打开的下载句柄仍可完整读完。
     if let Some(previous) = previous {
         let _ = std::fs::remove_file(&previous.package_path);
@@ -358,6 +393,7 @@ mod tests {
             &config,
             "platform=darwin&channel=stable&version=0.1.61",
             &headers,
+            None,
             vec![0x1f, 0x8b, 0x08, 0x00],
         ).await;
         assert_eq!(published.status, 200, "{:?}", String::from_utf8_lossy(&published.body));
@@ -384,6 +420,33 @@ mod tests {
             "latest 必须把发布时算好的 sha256 原样带回去"
         );
         assert_eq!(body["data"]["size"].as_u64().unwrap(), 4);
+        assert_eq!(body["data"]["signature"], "", "没签名的发布 latest 回空串，客户端据此拒装");
+        assert_eq!(body["data"]["keyId"], "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 发布时带签名：存进记录，latest 原样读回（含 `+ / =` 这类需要 URL 编码的字符）。
+    #[tokio::test]
+    async fn publish_with_signature_returns_it_from_latest() {
+        let store = Store::in_memory().unwrap();
+        let mut config = config();
+        let dir = std::env::temp_dir().join(format!("dsh-ota-sign-{}", uuid::Uuid::new_v4()));
+        config.ota_root = dir.to_string_lossy().into();
+        let headers = vec![("authorization".to_string(), "Bearer tok".to_string())];
+        let signature = "c2lnK2FiYy9kZWY=";
+        let encoded = "c2lnK2FiYy9kZWY%3D";
+        let query = format!(
+            "platform=darwin&channel=stable&version=1.2.3&signature={encoded}&key_id=release-2026"
+        );
+        let published = handle_publish(&store, &config, &query, &headers, None, vec![0x1f, 0x8b, 1]).await;
+        assert_eq!(published.status, 200, "{:?}", String::from_utf8_lossy(&published.body));
+
+        let latest = handle_latest(&store, &config, "platform=darwin&channel=stable");
+        let body: serde_json::Value = serde_json::from_slice(&latest.body).unwrap();
+        assert_eq!(body["data"]["version"], "1.2.3");
+        assert_eq!(body["data"]["signature"], signature, "签名必须原样回给客户端验");
+        assert_eq!(body["data"]["keyId"], "release-2026");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -392,7 +455,7 @@ mod tests {
     async fn publish_requires_token() {
         let store = Store::in_memory().unwrap();
         let config = config();
-        let body = handle_publish(&store, &config, "platform=darwin&channel=stable&version=1.0.0", &[], vec![0x1f, 0x8b]).await;
+        let body = handle_publish(&store, &config, "platform=darwin&channel=stable&version=1.0.0", &[], None, vec![0x1f, 0x8b]).await;
         assert_eq!(body.status, 401, "没有 Bearer token 必须拒");
 
         let wrong = handle_publish(
@@ -400,6 +463,7 @@ mod tests {
             &config,
             "platform=darwin&channel=stable&version=1.0.0",
             &[("authorization".to_string(), "Bearer nope".to_string())],
+            None,
             vec![0x1f, 0x8b],
         ).await;
         assert_eq!(wrong.status, 401);
@@ -407,7 +471,7 @@ mod tests {
         // 没配 token 时整个发布关闭
         let mut disabled = config.clone();
         disabled.ota_control_token = String::new();
-        let closed = handle_publish(&store, &disabled, "platform=darwin&channel=stable&version=1.0.0", &[], vec![0x1f, 0x8b]).await;
+        let closed = handle_publish(&store, &disabled, "platform=darwin&channel=stable&version=1.0.0", &[], None, vec![0x1f, 0x8b]).await;
         assert_eq!(closed.status, 403);
     }
 
@@ -420,12 +484,12 @@ mod tests {
         let headers = vec![("authorization".into(), "Bearer tok".into())];
         let mut original = vec![7; 200_000];
         original[..2].copy_from_slice(&[0x1f, 0x8b]);
-        assert_eq!(handle_publish(&store, &config, "platform=darwin&version=1.0.0", &headers, original.clone()).await.status, 200);
+        assert_eq!(handle_publish(&store, &config, "platform=darwin&version=1.0.0", &headers, None, original.clone()).await.status, 200);
         let mut download = handle_download(&store, "darwin/stable/1.0.0").await.ok().unwrap();
         assert_eq!(download.size, original.len() as u64);
         assert_eq!(download.sha256, format!("{:x}", Sha256::digest(&original)));
         let replacement = vec![0x1f, 0x8b, 1, 2];
-        assert_eq!(handle_publish(&store, &config, "platform=darwin&version=1.0.0", &headers, replacement.clone()).await.status, 200);
+        assert_eq!(handle_publish(&store, &config, "platform=darwin&version=1.0.0", &headers, None, replacement.clone()).await.status, 200);
         let mut received = Vec::new();
         loop {
             let (next, chunk) = download.read_chunk().await.unwrap();
@@ -449,8 +513,8 @@ mod tests {
         config.ota_root = dir.to_string_lossy().to_string();
         let headers = vec![("authorization".to_string(), "Bearer tok".to_string())];
 
-        handle_publish(&store, &config, "platform=darwin&channel=stable&version=1.0.0", &headers, vec![0x1f, 0x8b, 0]).await;
-        handle_publish(&store, &config, "platform=darwin&channel=stable&version=1.0.1", &headers, vec![0x1f, 0x8b, 0]).await;
+        handle_publish(&store, &config, "platform=darwin&channel=stable&version=1.0.0", &headers, None, vec![0x1f, 0x8b, 0]).await;
+        handle_publish(&store, &config, "platform=darwin&channel=stable&version=1.0.1", &headers, None, vec![0x1f, 0x8b, 0]).await;
 
         let latest = handle_latest(&store, &config, "platform=darwin&channel=stable");
         let body: serde_json::Value = serde_json::from_slice(&latest.body).unwrap();

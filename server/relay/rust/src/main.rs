@@ -1,3 +1,4 @@
+// 2026-12-08：启动时解析隧道注册密钥（可选 TUNNEL_SECRET_AUTOGEN 生成并落盘）。
 //! 中转入口：安全监听默认值、可用控制面依赖与非阻塞存储初始化。
 //!
 //! 控制台（`PLATFORM_ENABLED=1`）是可选的：打开时它接管 `/api/platform/v1/**` 与
@@ -31,13 +32,44 @@ async fn main() {
         return;
     }
 
-    let config = match Config::from_env() {
-        Ok(config) => Arc::new(config),
+    // 数据目录跟着控制台的库路径走，这样老部署（`PLATFORM_DB_PATH` 指到 /opt/.../data）
+    // 不用改一行配置。自动生成的隧道注册密钥也落在这里。
+    let console_config = ConsoleConfig::from_env();
+    let data_dir = std::path::PathBuf::from(&console_config.db_path)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("data"));
+
+    let mut config = match Config::from_env() {
+        Ok(config) => config,
         Err(message) => {
             eprintln!("配置错误：{message}");
             std::process::exit(1);
         }
     };
+    // 注册密钥：配了就用配置，没配且开了 `TUNNEL_SECRET_AUTOGEN=1` 才生成一份落盘。
+    // 默认不生成，现有部署（不校验）行为一字不变。
+    match dsh_relay::config::resolve_register_secret(config.tunnel_register_secret.take(), &data_dir) {
+        Ok((secret, generated)) => {
+            config.tunnel_register_secret = secret;
+            if let Some(generated) = generated {
+                // 密钥本身不进日志：日志会被转发出去，部署方读这个文件即可。
+                if generated.created {
+                    log(format!(
+                        "已生成隧道注册密钥并写入 {}，宿主需填同一个值（registerSecret）",
+                        generated.path.display()
+                    ));
+                } else {
+                    log(format!("已读取隧道注册密钥 {}", generated.path.display()));
+                }
+            }
+        }
+        Err(message) => {
+            eprintln!("配置错误：{message}");
+            std::process::exit(1);
+        }
+    }
+    let config = Arc::new(config);
 
     dsh_relay::install_config(config.clone());
     if !config.host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(config.host == "localhost") {
@@ -55,13 +87,6 @@ async fn main() {
 
     // 控制台：默认关闭。配置不全时只打警告、不挡转发——中转的首要职责是转发，
     // 登录配置缺了不该让整台服务起不来。
-    let console_config = ConsoleConfig::from_env();
-    // 升级状态与下载的临时文件放数据目录。跟着控制台的库路径走，这样老部署
-    // （`PLATFORM_DB_PATH` 指到 /opt/.../data）不用改一行配置。
-    let data_dir = std::path::PathBuf::from(&console_config.db_path)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("data"));
 
     // blob 仓库必须落在绝对路径上。相对路径跟着进程 CWD 跑（systemd 下是 `/`、
     // 手动启是当时那个目录），重启一次就可能换一个地方——表现是「手机上以前推上来的

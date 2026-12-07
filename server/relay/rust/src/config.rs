@@ -1,3 +1,4 @@
+// 2026-12-08：新增 TUNNEL_SECRET_AUTOGEN（默认关）：无配置时生成注册密钥写进数据目录（0600）。
 //! 环境变量配置：隧道宿主45秒先判死，中转默认60秒清理未响应连接。
 //!
 //! 对齐 Node 版 `lib/config.js`：所有可调项都走「越界直接报错、不 clamp」。一个手滑的
@@ -5,6 +6,99 @@
 //! 手机请求 429），启动即失败才留得下现场。
 
 use std::env;
+use std::path::{Path, PathBuf};
+
+/// 自动生成的注册密钥文件名。权限 0600，只给本机部署方读。
+const REGISTER_SECRET_FILE: &str = "tunnel-register-secret";
+
+/// 本轮启动自动生成（或复用）密钥文件时返回它，主进程据此打一行日志。
+pub struct GeneratedRegisterSecret {
+    pub path: PathBuf,
+    /// true = 这次新生成；false = 沿用上次生成的那份。
+    pub created: bool,
+}
+
+/// `TUNNEL_SECRET_AUTOGEN=1` 才自动生成；默认关，保持现有部署「不配就不校验」。
+fn autogen_enabled() -> bool {
+    matches!(
+        env::var("TUNNEL_SECRET_AUTOGEN").unwrap_or_default().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// 决定本次启动实际使用的注册密钥。
+///
+/// - 配了 `TUNNEL_REGISTER_SECRET`：用它，自动生成不参与。
+/// - 没配且开了 `TUNNEL_SECRET_AUTOGEN`：读数据目录里的密钥文件，没有就生成一个
+///   写进去（0600）——重启后沿用同一份，宿主不用跟着改。
+/// - 其余情况 `None`：不校验，行为与以前完全一样。
+pub fn resolve_register_secret(
+    configured: Option<String>,
+    data_dir: &Path,
+) -> Result<(Option<String>, Option<GeneratedRegisterSecret>), String> {
+    if configured.is_some() {
+        return Ok((configured, None));
+    }
+    if !autogen_enabled() {
+        return Ok((None, None));
+    }
+    let path = data_dir.join(REGISTER_SECRET_FILE);
+    let (secret, created) = read_or_create_register_secret(&path)?;
+    Ok((Some(secret), Some(GeneratedRegisterSecret { path, created })))
+}
+
+fn read_or_create_register_secret(path: &Path) -> Result<(String, bool), String> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let secret = text.trim();
+        if !secret.is_empty() {
+            return Ok((secret.to_string(), false));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("创建注册密钥目录失败 {}: {error}", parent.display()))?;
+        }
+    }
+    let secret = random_secret();
+    write_register_secret(path, &secret)?;
+    Ok((secret, true))
+}
+
+/// 32 字节随机数的十六进制：手抄不会看错大小写，也不会撞上查询串里要转义的字符。
+fn random_secret() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn write_register_secret(path: &Path, secret: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("写注册密钥失败 {}: {error}", path.display()))?;
+    writeln!(file, "{secret}")
+        .map_err(|error| format!("写注册密钥失败 {}: {error}", path.display()))?;
+    // 文件已存在时 `mode` 不生效，显式再收一次权限。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
 
 /// 默认更新源：官方预编译包在**编译时**烤进去的那组地址。
 ///
@@ -507,5 +601,36 @@ mod tests {
         config.max_blob_bytes = 5 * 1024 * 1024;
         config.max_frame_bytes = 4 * 1024 * 1024;
         assert!(config.check_limits().is_err(), "帧上限压小时同样要报错");
+    }
+
+    /// 自动生成的密钥只写一次、权限 0600，重启沿用同一份——宿主不用跟着改。
+    #[test]
+    fn generated_register_secret_is_written_once_with_owner_only_mode() {
+        let dir = std::env::temp_dir().join(format!("dsh-register-secret-{}", uuid::Uuid::new_v4()));
+        let path = dir.join(REGISTER_SECRET_FILE);
+        let (first, created) = read_or_create_register_secret(&path).unwrap();
+        assert!(created);
+        assert_eq!(first.len(), 64, "32 字节随机数的十六进制");
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "密钥文件只给属主读");
+        }
+
+        let (second, created) = read_or_create_register_secret(&path).unwrap();
+        assert!(!created);
+        assert_eq!(second, first, "再次启动必须沿用同一份密钥");
+
+        // 配了环境变量就用配置的那份，不碰磁盘。
+        let other = dir.join("unused");
+        let resolved = resolve_register_secret(Some("configured".into()), &other).unwrap();
+        assert_eq!(resolved.0.as_deref(), Some("configured"));
+        assert!(resolved.1.is_none());
+        assert!(!other.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

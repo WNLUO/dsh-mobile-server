@@ -1,3 +1,4 @@
+// 2026-12-08：注册回执加 tunnelAuth（secret / none），把「这次连接校验过没有」告诉宿主。
 //! 接入宿主隧道，协商有界 blob 上传并桥接保序的手机 WebSocket 流。
 //!
 //! 两条 WS 路径：
@@ -47,14 +48,15 @@ pub fn unregistered_timeouts() -> u64 {
 /// 整份镜像也只留凭据摘要，正文解析完就丢——那是每台宿主每 5 秒几十 KB 的白推（美国那台
 /// 实测入向 1.9MB/s、一天两百多 GB）。说了这一句，宿主就只推摘要帧。
 ///
-/// 老宿主只认帧类型、不读内容（`relay/tunnel.js` 收到 0x02 直接 resolve），多一个字段
-/// 没有任何影响；反过来，**没有这个字段就按「存镜像」处理**，所以老中转 + 新宿主也照旧。
-fn registered_ack(mirror_cache: bool) -> String {
-    registered_ack_with_blob(mirror_cache, crate::blob_store().is_some())
+/// `tunnelAuth` 说明这次连接是**按密钥校验过**（`"secret"`）还是**没校验**（`"none"`），
+/// 宿主据此在面板上提示「这台中转没开注册校验」。老宿主只认帧类型、不读内容，多一个
+/// 字段没有任何影响；没有这个字段就按「没校验」处理，所以新宿主 + 老中转也照旧。
+fn registered_ack(mirror_cache: bool, tunnel_auth: &str) -> String {
+    registered_ack_with_blob(mirror_cache, crate::blob_store().is_some(), tunnel_auth)
 }
 
-fn registered_ack_with_blob(mirror_cache: bool, blob: bool) -> String {
-    let mut value = serde_json::json!({"ok":true,"mirror":mirror_cache});
+fn registered_ack_with_blob(mirror_cache: bool, blob: bool, tunnel_auth: &str) -> String {
+    let mut value = serde_json::json!({"ok":true,"mirror":mirror_cache,"tunnelAuth":tunnel_auth});
     if blob {
         value["blobUpload"] = serde_json::json!({
             "maxChunkBytes": crate::blobstore::upload::MAX_CHUNK_BYTES,
@@ -77,6 +79,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= (x ^ y) as usize;
     }
     diff == 0
+}
+
+/// 注册密钥判定：返回这次连接采用的校验方式（写进 `registered` 的 `tunnelAuth`），
+/// 不匹配返回 None——调用方回 `bad_register_secret` 再断开。
+///
+/// 没配密钥是 `"none"` 而不是拒绝：默认部署不校验，老宿主照旧能连。
+fn registration_auth(expected: Option<&str>, presented: &str) -> Option<&'static str> {
+    match expected {
+        None => Some("none"),
+        Some(expected) => constant_time_eq(presented.as_bytes(), expected.as_bytes()).then_some("secret"),
+    }
 }
 
 /// 把已经读过请求头的连接接管成 WebSocket。
@@ -413,25 +426,25 @@ pub async fn accept_tunnel(
                 // 注册密钥：配了就必须对上，否则任何人自报一个 instanceId 就能顶掉真宿主、
                 // 把那个实例的手机请求（含凭据头）全收走。没配就维持原样放行，自建中转按需开启。
                 let expected_secret = crate::config().tunnel_register_secret.clone();
-                if let Some(expected) = expected_secret.as_deref() {
-                    let presented = request
-                        .get("secret")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
-                        log(format!("tunnel rejected: bad registration secret instance={instance_id}"));
-                        // 文案对齐插件 `status.js` 的中转准入识别（`/bad regist\w*\s+secret/i`）。
-                        tunnel.send_json(
-                            t::WS_ERROR,
-                            0,
-                            r#"{"code":"bad_register_secret","message":"bad registration secret"}"#,
-                        );
-                        // 与版本拒绝同一套收尾：等这一帧真的写出去再断，否则宿主只看到一条
-                        // 裸 1006，分不出「密钥不对」和「网络断了」。
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        break 'tunnel Some("bad register secret".to_string());
-                    }
-                }
+                let presented = request
+                    .get("secret")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let Some(tunnel_auth) =
+                    registration_auth(expected_secret.as_deref(), presented)
+                else {
+                    log(format!("tunnel rejected: bad registration secret instance={instance_id}"));
+                    // 文案对齐插件 `status.js` 的中转准入识别（`/bad regist\w*\s+secret/i`）。
+                    tunnel.send_json(
+                        t::WS_ERROR,
+                        0,
+                        r#"{"code":"bad_register_secret","message":"bad registration secret"}"#,
+                    );
+                    // 与版本拒绝同一套收尾：等这一帧真的写出去再断，否则宿主只看到一条
+                    // 裸 1006，分不出「密钥不对」和「网络断了」。
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    break 'tunnel Some("bad register secret".to_string());
+                };
                 // 版本门槛：先记账，再看要不要挡。
                 //
                 // **记账排在拦之前**：挡下来的那台也得留在账上，否则手机来问时中转说不出
@@ -524,7 +537,7 @@ pub async fn accept_tunnel(
                         crate::proxy::fail_all_pending(&previous, "replaced");
                     }
                 }
-                tunnel.send_json(t::REGISTERED, 0, &registered_ack(crate::config().mirror_cache));
+                tunnel.send_json(t::REGISTERED, 0, &registered_ack(crate::config().mirror_cache, tunnel_auth));
                 continue;
             }
             if matches!(frame_type, t::BLOB_PUT | t::BLOB_DELETE) {
@@ -1076,11 +1089,12 @@ mod tests {
     /// 「照推整份」——那是这次要省掉的两百多 GB。两条都钉住。
     #[test]
     fn registered_ack_carries_mirror_flag() {
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(true, false)).unwrap(), serde_json::json!({"ok":true,"mirror":true}));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(false, false)).unwrap(), serde_json::json!({"ok":true,"mirror":false}));
-        let capable: serde_json::Value = serde_json::from_str(&registered_ack_with_blob(false, true)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(true, false, "none")).unwrap(), serde_json::json!({"ok":true,"mirror":true,"tunnelAuth":"none"}));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(false, false, "none")).unwrap(), serde_json::json!({"ok":true,"mirror":false,"tunnelAuth":"none"}));
+        let capable: serde_json::Value = serde_json::from_str(&registered_ack_with_blob(false, true, "secret")).unwrap();
         assert_eq!(capable["blobUpload"]["maxChunkBytes"], 49152);
         assert_eq!(capable["blobUpload"]["maxBlobBytes"], crate::config().max_blob_bytes);
+        assert_eq!(capable["tunnelAuth"], "secret", "校验过的连接要告诉宿主");
     }
 
     /// 注册密钥比较：同值才算过，长度或任一字节不同都必须拒绝。
@@ -1091,6 +1105,16 @@ mod tests {
         assert!(!constant_time_eq(b"s3cret", b"s3cres"));
         assert!(!constant_time_eq(b"s3cret", b"s3cret-longer"));
         assert!(!constant_time_eq(b"s3cret", b""));
+    }
+
+    /// 没配密钥 → 放行且标明 `none`；配上且对上 → `secret`；配上但对不上 → 拒绝注册。
+    #[test]
+    fn registration_auth_marks_secret_or_none_and_rejects_mismatch() {
+        assert_eq!(registration_auth(None, ""), Some("none"));
+        assert_eq!(registration_auth(None, "随便什么"), Some("none"), "没配密钥时不看宿主报什么");
+        assert_eq!(registration_auth(Some("s3cret"), "s3cret"), Some("secret"));
+        assert_eq!(registration_auth(Some("s3cret"), ""), None);
+        assert_eq!(registration_auth(Some("s3cret"), "s3cres"), None, "配了密钥就必须完全一致");
     }
 }
 
