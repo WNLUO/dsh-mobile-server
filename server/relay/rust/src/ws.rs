@@ -1,6 +1,7 @@
 // 控制帧走独立有界队列并优先投递；帧滞留或长时间无有效投递按 stale 关链。
 // 2026-12-08：注册回执加 tunnelAuth（secret / none），把「这次连接校验过没有」告诉宿主。
 // 2026-12-08：WS 显式限帧、实例号限长、在线隧道数设上限；握手准入带上设备标识。
+// 2026-12-12：QUIC 试点复用上行路径，forward_phone_data 提为 pub(crate)，其余语义不变。
 //! 接入宿主隧道，协商有界 blob 上传并桥接保序的手机 WebSocket 流。
 //!
 //! 两条 WS 路径：
@@ -909,7 +910,8 @@ pub(crate) fn drain_queued_upstream(tunnel: &Arc<Tunnel>, id: u64, entry: &mut W
 }
 
 /// pending 锁覆盖判 ready 与发帧，确保 wsOpen 排空队列时新帧不会抢先。
-fn forward_phone_data(tunnel: &Arc<Tunnel>, id: u64, message: Message, limit: usize) -> bool {
+/// QUIC 试点的数据流复用这条上行路径（注册不依赖 WebSocketStream）。
+pub(crate) fn forward_phone_data(tunnel: &Arc<Tunnel>, id: u64, message: Message, limit: usize) -> bool {
     let mut pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Pending::Ws(entry)) = pending.get_mut(&id) else { return false };
     if entry.phone_tx.is_none() { return false; }
