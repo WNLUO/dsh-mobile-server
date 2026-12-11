@@ -1,3 +1,4 @@
+// 2026-12-12：QUIC 试点旁挂（默认关），UDP 绑定失败只告警，不影响 TCP/WSS。
 // 2026-12-08：启动时解析隧道注册密钥（可选 TUNNEL_SECRET_AUTOGEN 生成并落盘）。
 // 2026-12-08：控制台初始化失败改为直接退出（不再退化为放行一切的纯转发）；主控地址只认 https/回环。
 //! 中转入口：安全监听默认值、可用控制面依赖与非阻塞存储初始化。
@@ -212,6 +213,19 @@ async fn main() {
                 });
             }
         });
+    }
+
+    // QUIC 试点：默认关，`QUIC_PILOT=1` 才在同一 UDP 端口旁挂裸 QUIC。
+    // 绑不上（同端口已被 TCP 之外的进程占用、证书配错等）只打一行告警，
+    // TCP 监听与 WSS 转发已经在上面跑着，绝不让试点把主链路带下去。
+    match dsh_relay::quic::start(config.clone()) {
+        Ok(Some(handle)) => log(format!(
+            "QUIC 试点已旁挂 udp={} alpn={}",
+            handle.addr,
+            String::from_utf8_lossy(dsh_relay::quic::ALPN)
+        )),
+        Ok(None) => {}
+        Err(message) => log(format!("警告：QUIC 试点未启动（{message}）；TCP/WSS 主链路不受影响")),
     }
 
     match startup {

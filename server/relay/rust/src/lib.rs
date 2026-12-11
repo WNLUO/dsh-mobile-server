@@ -15,6 +15,9 @@
 //! 它是可选的——`PLATFORM_ENABLED` 没设时整套不生效，中转就是纯转发。
 //! 控制台与转发只有一处交界：隧道接入前的准入校验，转发路径本身不碰数据库。
 //!
+//! 另一个旁挂能力是 `quic`：默认关，显式打开后在同一 UDP 端口收试点双向流。
+//! 它不接 WSS 的转发、控制与认证，绑不上端口只告警，主链路一字不改。
+//!
 //! 自己认领的路径：`/healthz`、`/api/mobile/v1/health`（地址体检）、`/status`，
 //! 以及控制台打开时的 `/api/platform/v1/**` 与 `/platform/**`；其余全部转发。
 //!
@@ -29,6 +32,7 @@ pub mod http;
 pub mod mirror;
 pub mod plugin_versions;
 pub mod proxy;
+pub mod quic;
 pub mod selfupdate;
 pub mod store;
 pub mod tunnel;

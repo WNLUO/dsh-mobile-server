@@ -1,3 +1,4 @@
+// 2026-12-12：新增 QUIC 旁挂试点开关（QUIC_PILOT / QUIC_CERT_PATH，默认关）。
 // 2026-12-08：新增 TUNNEL_SECRET_AUTOGEN（默认关）：无配置时生成注册密钥写进数据目录（0600）。
 // 2026-12-08：主控回包能改本机准入，主控地址只认 https 或回环，明文公网地址不落地。
 //! 环境变量配置：隧道宿主45秒先判死，中转默认60秒清理未响应连接。
@@ -299,6 +300,19 @@ pub struct Config {
     /// 只堵「冒名顶替一台正在服务的真宿主」：密钥是部署方的参数，中转不通过任何接口公开它。
     pub tunnel_register_secret: Option<String>,
 
+    // ── QUIC 旁挂试点 ──────────────────────────────────────────────
+    /// QUIC 试点开关（`QUIC_PILOT`，**默认关**）。
+    ///
+    /// 打开后在同一 UDP 端口旁挂一条裸 QUIC 监听，只做试点双向流；WSS/TCP 主链路一个
+    /// 字节都不改。UDP 绑不上（同端口已被占用等）只打告警，不影响 TCP 服务。
+    /// 显式写 `1`/`true`/`yes` 才开。
+    pub quic_pilot: bool,
+    /// QUIC 证书 PEM 路径（`QUIC_CERT_PATH`，**默认空 = 启动时自签**）。
+    ///
+    /// 文件里放证书链和 PKCS#8 私钥（两段 PEM 拼在一起）。自签只用于试点，正式测试要让
+    /// 客户端信任同一个证书；空值时每次启动都现签一张临时的。
+    pub quic_cert_path: Option<String>,
+
     // ── 自动更新 ─────────────────────────────────────────────────
     /// **默认关**。开了之后这台中转会自己升到更新源上的新版本。
     pub self_update: bool,
@@ -448,6 +462,16 @@ impl Config {
                 Ok(raw) if !raw.trim().is_empty() => Some(raw),
                 _ => None,
             },
+            // QUIC 试点默认关；只有 `QUIC_PILOT=1` 这类显式值才绑 UDP。
+            quic_pilot: matches!(
+                env::var("QUIC_PILOT").unwrap_or_default().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            ),
+            // 配了路径就用那份 PEM（证书链 + 私钥）；没配就启动时自签，只用于试点。
+            quic_cert_path: match env::var("QUIC_CERT_PATH") {
+                Ok(raw) if !raw.trim().is_empty() => Some(raw),
+                _ => None,
+            },
             // 越界即失败：写 6 小时会被抬成一天的话，配置看着生效、实际不是那个数。
             self_update_interval_seconds: update_interval_seconds()?,
             // 环境变量优先；没设就用编译期烤进来的那组（官方预编译包才有），
@@ -515,6 +539,8 @@ impl Default for Config {
             debug_sync_stats: false,
             min_plugin_version: None,
             tunnel_register_secret: None,
+            quic_pilot: false,
+            quic_cert_path: None,
             mirror_cache: true,
             mirror_fallback_ms: 2_500,
             blob_store: false,

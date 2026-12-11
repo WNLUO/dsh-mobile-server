@@ -30,6 +30,11 @@ base64 = "0.22"
 # 控制台要跟登录系统打交道（换 token / 取 userinfo）。rustls 编进二进制，
 # 服务器上不用装 OpenSSL 开发包。
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset"] }
+# QUIC 旁挂试点（默认关）：quinn 跑裸 QUIC 双向流，rustls 只开 ring，rcgen 仅用于启动时自签。
+# 关掉 quinn 默认特性里的 platform-verifier：试点自己带证书，不需要系统根证书那一大串依赖。
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
