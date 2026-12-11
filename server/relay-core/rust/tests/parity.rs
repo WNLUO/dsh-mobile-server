@@ -98,6 +98,7 @@ fn encode_frame_matches_js_byte_for_byte() {
         ("migrate", t::MIGRATE),
         ("blobPut", t::BLOB_PUT),
         ("blobDelete", t::BLOB_DELETE),
+        ("blobOffsetQuery", t::BLOB_OFFSET_QUERY),
     ];
 
     for (name, code) in cases {
@@ -350,6 +351,7 @@ fn type_table_matches_js() {
         ("migrate", t::MIGRATE),
         ("blobPut", t::BLOB_PUT),
         ("blobDelete", t::BLOB_DELETE),
+        ("blobOffsetQuery", t::BLOB_OFFSET_QUERY),
     ]
     .iter()
     .map(|(name, code)| (name.to_string(), *code))

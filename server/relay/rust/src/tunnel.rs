@@ -1,3 +1,4 @@
+// 控制帧走独立有界队列并优先投递；帧滞留或长时间无有效投递按 stale 关链。
 // 隧道心跳 PING/PONG 与控制帧同口径放行积压门槛，普通数据预算保持不变。
 //! 管理单条隧道、转发名额与双向排队字节预算。
 //!
@@ -6,7 +7,7 @@
 //! 隧道对象（旧连接可能还停在 OPEN，收不到 close 帧）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ use crate::config::Config;
 
 /// 一条隧道发往宿主方向的帧。发送经过一个专用的写任务串行化，
 /// 这样「选帧 → 写 socket」不会和别的写操作交错。
+/// 控制帧与数据帧分走两条有界通道，写任务优先取控制帧；入队时刻记在隧道自己的
+/// 队列账上（mpsc 是 FIFO，队首就是最早一帧），用于滞留判定。
 pub type OutFrame = Message;
 
 /// 隧道上等待中的条目：一次 HTTP 往返，或一条手机 WS 的桥接。
@@ -114,8 +117,12 @@ pub(crate) fn ws_data_bytes(message: &Message) -> usize {
 
 /// 一条隧道的运行时状态。
 pub struct Tunnel {
-    /// 发往宿主的帧队列。
-    pub out_tx: mpsc::Sender<OutFrame>,
+    /// 发往宿主的数据帧队列。有界 mpsc，超限只丢这一帧，照旧不关隧道。
+    pub data_tx: mpsc::Sender<OutFrame>,
+    /// 发往宿主的控制帧队列。默认与数据通道同源，生产连接在 ws.rs 里换成独立通道。
+    control_tx: std::sync::Mutex<mpsc::Sender<OutFrame>>,
+    /// 是否已换上独立控制通道。没有时维持单通道契约：满了只丢这一帧。
+    control_separate: AtomicBool,
     pub pending: std::sync::Mutex<HashMap<u64, Pending>>,
     pub next_id: AtomicU64,
     /// 隧道发往宿主方向的积压字节数。
@@ -134,6 +141,59 @@ pub struct Tunnel {
     pub closed: std::sync::atomic::AtomicBool,
     /// 与 `backlog` 同一个计数的另一个句柄。
     backlog_arc: std::sync::Arc<AtomicI64>,
+    /// 队列记账：在队帧数、其中数据帧数、最早一帧的入队时刻。
+    queue_book: std::sync::Mutex<QueueBook>,
+    /// 最近一次真正把**数据帧**写进 socket 的时刻。ping/pong 不算：它们只证明
+    /// socket 活着，证明不了对端还在读。
+    last_data_delivery: std::sync::Mutex<Instant>,
+    /// 写任务正卡在 socket.send 上（帧已出队但还没真正投递）。
+    delivery_busy: AtomicBool,
+    /// 关链时打断读循环的通知。只置 `closed` 不够：读循环阻塞在 source.next() 上，
+    /// 没人看标志位，日志说终止了连接却还挂着。
+    kill_tx: std::sync::Mutex<Option<oneshot::Sender<String>>>,
+}
+
+#[derive(Default)]
+struct QueueBook {
+    data_count: usize,
+    control_count: usize,
+    data_oldest: Option<Instant>,
+    control_oldest: Option<Instant>,
+}
+
+/// 帧在队列里待久了就是 stale：socket 活着不等于对端在读。
+pub fn frame_is_stale(enqueued_at: Instant, now: Instant, sojourn: Duration) -> bool {
+    now.saturating_duration_since(enqueued_at) > sojourn
+}
+
+/// 投递探针：有数据还挂着、却长时间没有一次真正的写入，才算「无有效投递」。
+/// ping/pong 只刷新 socket 存活，不刷新这个期限。
+pub fn delivery_probe_stalled(
+    now: Instant,
+    last_data_delivery: Instant,
+    data_pending: usize,
+    writing: bool,
+    sojourn: Duration,
+) -> bool {
+    (data_pending > 0 || writing)
+        && now.saturating_duration_since(last_data_delivery) > sojourn
+}
+
+/// 心跳拍：Delay 模式。积压的 tick 不补发，避免重连 / 背压恢复后一拍接一拍立刻判死。
+pub fn heartbeat_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// 读端因背压暂停时跳过 pong 看门狗：那是「还没轮到读」，不是死链。
+pub fn pong_watchdog_should_kill(
+    now_ms: i64,
+    last_pong_ms: i64,
+    timeout_ms: i64,
+    backpressured: bool,
+) -> bool {
+    !backpressured && now_ms.saturating_sub(last_pong_ms) > timeout_ms
 }
 
 /// 隧道发往宿主方向的积压上限（与 Node 版同名常量）。
@@ -142,6 +202,10 @@ pub const MAX_TUNNEL_BUFFERED_BYTES: i64 = 16 * 1024 * 1024;
 pub const TUNNEL_FEED_HIGH_WATER_BYTES: i64 = MAX_TUNNEL_BUFFERED_BYTES / 2;
 /// 回落到这个水位就恢复读。
 pub const TUNNEL_FEED_LOW_WATER_BYTES: i64 = MAX_TUNNEL_BUFFERED_BYTES / 4;
+/// 控制帧通道容量。写任务停摆时控制帧也会堆满：满了关链，不静默丢取消与心跳。
+pub const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// 帧滞留 / 无有效投递的期限。超过就按 stale 关链（与响应背压 30s 同档）。
+pub const TUNNEL_SOJOURN_MS: i64 = 30_000;
 
 /// 不受积压门槛管的小控制帧：取消 / 暂停 / 恢复 / 关闭 / 心跳。
 ///
@@ -157,10 +221,15 @@ fn is_control_frame(frame_type: u8) -> bool {
 }
 
 impl Tunnel {
-    pub fn new(out_tx: mpsc::Sender<OutFrame>) -> Arc<Self> {
+    pub fn new(data_tx: mpsc::Sender<OutFrame>) -> Arc<Self> {
+        // 默认与数据通道同源，保持 Tunnel::new 的单通道契约（proxy / blob 侧照旧）。
+        // 真正的中转连接用 install_control_channel 换成独立通道，写任务才优先取控制帧。
+        let control_tx = data_tx.clone();
         let backlog_arc = std::sync::Arc::new(AtomicI64::new(0));
         Arc::new(Self {
-            out_tx,
+            data_tx,
+            control_tx: std::sync::Mutex::new(control_tx),
+            control_separate: AtomicBool::new(false),
             pending: std::sync::Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             backlog: backlog_arc.clone(),
@@ -169,6 +238,10 @@ impl Tunnel {
             last_seen: std::sync::Mutex::new(Instant::now()),
             instance_id: std::sync::Mutex::new(String::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
+            queue_book: std::sync::Mutex::new(QueueBook::default()),
+            last_data_delivery: std::sync::Mutex::new(Instant::now()),
+            delivery_busy: AtomicBool::new(false),
+            kill_tx: std::sync::Mutex::new(None),
         })
     }
 
@@ -215,6 +288,78 @@ impl Tunnel {
         self.backlog_arc.clone()
     }
 
+    /// 生产连接换上自己的控制通道；写任务持有 receiver。
+    pub fn install_control_channel(&self, tx: mpsc::Sender<OutFrame>) {
+        *self.control_tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+        self.control_separate.store(true, Ordering::SeqCst);
+    }
+
+    /// 入队：和记账同锁，写任务不会在记账之前把帧取走。
+    fn enqueue(&self, message: Message, control: bool) -> Result<(), mpsc::error::TrySendError<Message>> {
+        let mut book = self.queue_book.lock().unwrap_or_else(|e| e.into_inner());
+        let result = if control {
+            self.control_tx.lock().unwrap_or_else(|e| e.into_inner()).try_send(message)
+        } else {
+            self.data_tx.try_send(message)
+        };
+        if result.is_ok() {
+            let at = Instant::now();
+            if control {
+                if book.control_count == 0 {
+                    book.control_oldest = Some(at);
+                }
+                book.control_count += 1;
+            } else {
+                if book.data_count == 0 {
+                    book.data_oldest = Some(at);
+                }
+                book.data_count += 1;
+            }
+        }
+        result
+    }
+
+    /// 帧被写任务取出：此时它已不在队列里，滞留计时到此为止。
+    pub fn note_dequeued(&self, control: bool) {
+        let mut book = self.queue_book.lock().unwrap_or_else(|e| e.into_inner());
+        if control {
+            book.control_count = book.control_count.saturating_sub(1);
+            if book.control_count == 0 {
+                book.control_oldest = None;
+            }
+        } else {
+            book.data_count = book.data_count.saturating_sub(1);
+            if book.data_count == 0 {
+                book.data_oldest = None;
+            }
+        }
+    }
+
+    /// 写任务开始 / 结束一次 socket 写入。
+    pub fn set_delivery_busy(&self, busy: bool) {
+        self.delivery_busy.store(busy, Ordering::SeqCst);
+    }
+
+    /// 只有数据帧真正写出去才算有效投递；ping/pong 不刷新它。
+    pub fn note_data_delivery(&self) {
+        *self.last_data_delivery.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub fn delivery_snapshot(&self) -> (Option<Instant>, usize, bool, Instant) {
+        let book = self.queue_book.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = match (book.data_oldest, book.control_oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let last = *self.last_data_delivery.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            oldest,
+            book.data_count,
+            self.delivery_busy.load(Ordering::SeqCst),
+            last,
+        )
+    }
+
     pub fn touch(&self) {
         if let Ok(mut last) = self.last_seen.lock() {
             *last = Instant::now();
@@ -231,6 +376,23 @@ impl Tunnel {
 
     pub fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// 读循环在 `ws.rs` 里装一个 oneshot，让关链能真正打断阻塞中的 `source.next()`。
+    pub fn install_kill_switch(&self, tx: oneshot::Sender<String>) {
+        *self.kill_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    /// 关链并带上原因。重复调用只记第一次：控制通道满、滞留超时、心跳超时可能同时发生。
+    pub fn kill(&self, reason: &str) {
+        if self.is_closed() {
+            return;
+        }
+        self.mark_closed();
+        log(format!("tunnel closing: {reason}"));
+        if let Some(tx) = self.kill_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(reason.to_string());
+        }
     }
 
     /// 有没有名额再挂一条请求。SSE 单独计数：一次对话占一条，多余的重连应当快速失败。
@@ -357,8 +519,15 @@ impl Tunnel {
         }
         // 记账在真正入队之前：入队之后写任务随时可能发出并减回去。
         self.backlog.fetch_add(len, Ordering::SeqCst);
-        match self.out_tx.try_send(Message::Binary(frame.into())) {
+        match self.enqueue(Message::Binary(frame.into()), control) {
             Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) if control && self.control_separate.load(Ordering::SeqCst) => {
+                // 控制通道满说明写任务已经停摆。静默丢取消 / 心跳会让两端互相判死，
+                // 所以这里关链，由读循环的 kill 通知收尾。
+                self.backlog.fetch_sub(len, Ordering::SeqCst);
+                self.kill("control queue full");
+                false
+            }
             Err(_) => {
                 self.backlog.fetch_sub(len, Ordering::SeqCst);
                 false
@@ -838,6 +1007,91 @@ mod tests {
         assert!(slot.clear_if_current(&second));
         assert!(slot.get().is_none());
     }
+
+    /// 控制帧独立队列：数据通道塞满只挡数据帧，控制帧和心跳照旧进自己的通道。
+    #[test]
+    fn control_frames_have_an_independent_queue() {
+        let (data_tx, mut data_rx) = mpsc::channel(1);
+        let (control_tx, mut control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+        let tunnel = Tunnel::new(data_tx);
+        tunnel.install_control_channel(control_tx);
+        assert!(tunnel.send_frame(t::HTTP_BODY, 1, Payload::Bytes(vec![1])));
+        assert!(!tunnel.send_frame(t::HTTP_BODY, 2, Payload::Bytes(vec![2])), "数据通道满了就该丢这一帧");
+        assert!(!tunnel.is_closed(), "数据背压不许关隧道");
+        assert!(tunnel.send_empty(t::HTTP_CANCEL, 3), "取消帧不该被数据背压挡住");
+        assert!(tunnel.send_empty(t::PING, 0), "心跳帧走控制通道");
+        assert!(control_rx.try_recv().is_ok());
+        assert!(control_rx.try_recv().is_ok());
+        assert!(control_rx.try_recv().is_err(), "控制通道里只有那两帧");
+        assert!(data_rx.try_recv().is_ok());
+        assert!(data_rx.try_recv().is_err(), "数据通道里只有那一帧");
+    }
+
+    /// 控制通道满说明写任务停摆：关链，不静默丢掉取消与心跳。
+    #[test]
+    fn control_queue_full_closes_the_tunnel() {
+        let (data_tx, _rx) = mpsc::channel(1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let tunnel = Tunnel::new(data_tx);
+        tunnel.install_control_channel(control_tx);
+        assert!(tunnel.send_empty(t::HTTP_CANCEL, 1));
+        assert!(!tunnel.send_empty(t::PING, 0));
+        assert!(tunnel.is_closed(), "控制通道满了必须关链，不能静默丢心跳");
+    }
+
+    /// 滞留超时与投递探针：都是单调时钟判定，ping/pong 刷新的存活不顶用。
+    #[test]
+    fn stale_frame_and_delivery_probe_close_stale_links() {
+        let now = Instant::now();
+        let sojourn = Duration::from_millis(100);
+        assert!(!frame_is_stale(now, now + sojourn, sojourn));
+        assert!(frame_is_stale(now, now + sojourn + Duration::from_millis(1), sojourn));
+        let after = now + sojourn + Duration::from_millis(1);
+        assert!(!delivery_probe_stalled(now + sojourn, now, 0, false, sojourn));
+        assert!(delivery_probe_stalled(after, now, 1, false, sojourn), "有数据挂着却没有有效投递");
+        assert!(delivery_probe_stalled(after, now, 0, true, sojourn), "卡在写 socket 上同样算");
+        assert!(!delivery_probe_stalled(now + Duration::from_millis(10), now, 1, false, sojourn));
+
+        let (data_tx, _rx) = mpsc::channel(8);
+        let tunnel = Tunnel::new(data_tx);
+        assert!(tunnel.send_frame(t::HTTP_BODY, 1, Payload::Bytes(vec![1])));
+        assert!(tunnel.send_empty(t::PING, 0));
+        let (oldest, data_pending, writing, last_delivery) = tunnel.delivery_snapshot();
+        assert!(oldest.is_some(), "有帧在队就该记下最早入队时刻");
+        assert_eq!(data_pending, 1, "心跳不算待投递的数据帧");
+        assert!(!writing);
+        assert!(last_delivery <= Instant::now());
+    }
+
+    /// 背压暂停期间不误判死链；恢复后仍按原阈值判死。
+    #[test]
+    fn pong_watchdog_skips_while_read_side_is_backpressured() {
+        let now = 100_000i64;
+        let stale = now - 60_000;
+        assert!(pong_watchdog_should_kill(now, stale, 45_000, false));
+        assert!(!pong_watchdog_should_kill(now, stale, 45_000, true), "背压暂停时不能把没轮到读当成死链");
+        assert!(!pong_watchdog_should_kill(now, now - 1_000, 45_000, false));
+    }
+
+    /// 积压 tick 不补发：Delay 模式下一拍只等一个完整周期，恢复重新武装也是一拍。
+    #[tokio::test]
+    async fn heartbeat_interval_is_delay_not_burst() {
+        let period = Duration::from_millis(50);
+        let mut interval = heartbeat_interval(period);
+        interval.tick().await; // 首拍立即
+        tokio::time::sleep(period * 4).await; // 攒下 3 拍
+        interval.tick().await; // Delay 只把当前这一拍补上，不连发
+        let before = Instant::now();
+        interval.tick().await; // Burst 会立刻再来一拍；Delay 要等一整个周期
+        let waited = before.elapsed();
+        assert!(waited >= period / 2, "Delay 模式不许把积压 tick 连着打出来（实际 {waited:?}）");
+        assert!(waited < period * 3, "也不许无限拖延（实际 {waited:?}）");
+        // 恢复 / 重连时重新武装：下一个 tick 同样是一个完整周期之后。
+        interval.reset_at(tokio::time::Instant::now() + period);
+        let before = Instant::now();
+        interval.tick().await;
+        assert!(before.elapsed() >= period / 2, "重新武装后不能立刻打死新连接");
+    }
 }
 
 
@@ -849,11 +1103,14 @@ mod heartbeat_tests {
     fn heartbeats_bypass_backlog_limit_without_increasing_data_budget() {
         for kind in [t::PING, t::PONG] {
             let (tx, mut rx) = mpsc::channel(8);
+            let (control_tx, mut control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
             let tunnel = Tunnel::new(tx);
+            tunnel.install_control_channel(control_tx);
             tunnel.backlog.store(MAX_TUNNEL_BUFFERED_BYTES * 2, Ordering::SeqCst);
             assert!(tunnel.send_empty(kind, 0), "拥塞时心跳照旧放行");
-            assert!(rx.try_recv().is_ok());
+            assert!(control_rx.try_recv().is_ok(), "心跳帧走控制通道，不被数据背压挡住");
             assert!(!tunnel.send_frame(t::WS_TEXT, 1, Payload::Bytes(vec![1])), "数据帧仍被背压挡住");
+            assert!(rx.try_recv().is_err(), "数据帧没有挤进控制通道");
         }
     }
 }

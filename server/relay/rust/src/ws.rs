@@ -1,3 +1,4 @@
+// 控制帧走独立有界队列并优先投递；帧滞留或长时间无有效投递按 stale 关链。
 // 2026-12-08：注册回执加 tunnelAuth（secret / none），把「这次连接校验过没有」告诉宿主。
 // 2026-12-08：WS 显式限帧、实例号限长、在线隧道数设上限；握手准入带上设备标识。
 //! 接入宿主隧道，协商有界 blob 上传并桥接保序的手机 WebSocket 流。
@@ -25,7 +26,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::http::RequestHead;
-use crate::tunnel::{log, ws_data_bytes, Pending, Tunnel, TunnelSlot, WsPending};
+use crate::tunnel::{
+    delivery_probe_stalled, frame_is_stale, heartbeat_interval, log, pong_watchdog_should_kill,
+    ws_data_bytes, OutFrame, Pending, Tunnel, TunnelSlot, WsPending, CONTROL_QUEUE_CAPACITY,
+    TUNNEL_FEED_HIGH_WATER_BYTES, TUNNEL_FEED_LOW_WATER_BYTES, TUNNEL_SOJOURN_MS,
+};
 
 type WsReader = BufReader<TcpStream>;
 
@@ -276,8 +281,10 @@ pub async fn accept_tunnel(
         return Ok(());
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(1024);
-    let tunnel = Tunnel::new(out_tx);
+    let (data_tx, mut data_rx) = mpsc::channel::<OutFrame>(1024);
+    let (control_tx, mut control_rx) = mpsc::channel::<OutFrame>(CONTROL_QUEUE_CAPACITY);
+    let tunnel = Tunnel::new(data_tx);
+    tunnel.install_control_channel(control_tx);
     let blob_tx = crate::blob_store().map(|store| crate::blobstore::upload::spawn(store, Arc::downgrade(&tunnel)));
 
     // 这里**先不登记**。这台是哪个实例要等 `register` 帧到了才知道，而公用中转上
@@ -296,21 +303,35 @@ pub async fn accept_tunnel(
     let connected_at = std::time::Instant::now();
     let mut instance_label = "unregistered".to_string();
 
-    // 写任务：把 out_rx 里的帧串行写出去，写完再减积压。
+    // 写任务：控制帧优先取，随后才是数据帧。两条通道都关了才退出。
+    // 帧一取出就算离开队列；真正写进 socket 才归还积压并刷新投递探针。
     let backlog = tunnel.backlog_handle();
     let tunnel_for_write = tunnel.clone();
     let writer = tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
-            let len = match &message {
+        loop {
+            let (frame, control) = tokio::select! {
+                biased;
+                Some(message) = control_rx.recv() => (message, true),
+                Some(message) = data_rx.recv() => (message, false),
+                else => break,
+            };
+            let len = match &frame {
                 Message::Binary(bytes) => bytes.len() as i64,
                 _ => 0,
             };
-            if let Err(error) = sink.send(message).await {
+            tunnel_for_write.note_dequeued(control);
+            tunnel_for_write.set_delivery_busy(true);
+            if let Err(error) = sink.send(frame).await {
                 log(format!("tunnel write failed: {error}"));
+                tunnel_for_write.set_delivery_busy(false);
                 break;
             }
+            tunnel_for_write.set_delivery_busy(false);
+            if !control {
+                tunnel_for_write.note_data_delivery();
+            }
             if len > 0 {
-                backlog.fetch_sub(len, Ordering::SeqCst);
+                backlog.fetch_sub(len as i64, Ordering::SeqCst);
             }
             if tunnel_for_write.is_closed() {
                 break;
@@ -319,28 +340,59 @@ pub async fn accept_tunnel(
         let _ = sink.close().await;
     });
 
-    // 心跳：阈值到了真正掐断读循环。
+    // 心跳：Delay 拍 + 滞留 / 投递探针。阈值到了真正掐断读循环。
     //
     // 只把 `closed` 置位是不够的——读循环此时阻塞在 `source.next()` 上，标志位没有任何
     // 东西去看它，表现为「日志说终止了，连接还挂着」。所以用一条 oneshot 通知它退出。
-    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<String>();
+    tunnel.install_kill_switch(kill_tx);
     let heartbeat = {
         let tunnel = tunnel.clone();
         let last_pong = last_pong.clone();
         let config = crate::config();
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_millis(config.tunnel_heartbeat_ms));
+            let period = Duration::from_millis(config.tunnel_heartbeat_ms);
+            let sojourn = Duration::from_millis(TUNNEL_SOJOURN_MS as u64);
+            let mut interval = heartbeat_interval(period);
+            let mut was_backpressured = false;
             loop {
                 interval.tick().await;
                 if tunnel.is_closed() {
                     break;
                 }
-                if now_ms() - last_pong.load(Ordering::SeqCst) > config.tunnel_pong_timeout_ms as i64 {
-                    log("tunnel heartbeat timeout, terminating");
-                    tunnel.mark_closed();
-                    let _ = kill_tx.send(());
+                let now = Instant::now();
+                let (oldest, data_pending, writing, last_delivery) = tunnel.delivery_snapshot();
+                if oldest.map(|at| frame_is_stale(at, now, sojourn)).unwrap_or(false) {
+                    tunnel.kill("frame sojourn timeout");
                     break;
+                }
+                if delivery_probe_stalled(now, last_delivery, data_pending, writing, sojourn) {
+                    tunnel.kill("no effective delivery");
+                    break;
+                }
+                // 读端因背压暂停时没轮到读 pong，不能当死链。恢复时重新武装：积压的
+                // tick 不补发，否则刚恢复的连接会被连着几拍立刻判死。
+                let backpressured = if was_backpressured {
+                    tunnel.backlog() > TUNNEL_FEED_LOW_WATER_BYTES
+                } else {
+                    tunnel.backlog() > TUNNEL_FEED_HIGH_WATER_BYTES
+                };
+                if backpressured {
+                    was_backpressured = true;
+                } else {
+                    if was_backpressured {
+                        was_backpressured = false;
+                        interval.reset_at(tokio::time::Instant::now() + period);
+                        log("tunnel heartbeat re-armed after backpressure");
+                    } else if pong_watchdog_should_kill(
+                        now_ms(),
+                        last_pong.load(Ordering::SeqCst),
+                        config.tunnel_pong_timeout_ms as i64,
+                        false,
+                    ) {
+                        tunnel.kill("heartbeat timeout");
+                        break;
+                    }
                 }
                 tunnel.send_empty(t::PING, 0);
             }
@@ -365,9 +417,10 @@ pub async fn accept_tunnel(
                 Some(Err(error)) => break 'tunnel Some(format!("read error: {error}")),
                 None => break 'tunnel Some("stream ended without a close frame (1006)".to_string()),
             },
-            _ = &mut kill_rx => {
-                log("tunnel killed by heartbeat timeout");
-                break 'tunnel Some("heartbeat timeout".to_string());
+            reason = &mut kill_rx => {
+                let reason = reason.unwrap_or_else(|_| "watchdog closed tunnel".to_string());
+                log(format!("tunnel killed by watchdog: {reason}"));
+                break 'tunnel Some(reason);
             }
             _ = &mut registration_deadline, if instance_label == "unregistered" => {
                 let total = UNREGISTERED_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -600,7 +653,7 @@ pub async fn accept_tunnel(
                 tunnel.send_json(t::REGISTERED, 0, &registered_ack(crate::config().mirror_cache, tunnel_auth));
                 continue;
             }
-            if matches!(frame_type, t::BLOB_PUT | t::BLOB_DELETE) {
+            if matches!(frame_type, t::BLOB_PUT | t::BLOB_DELETE | t::BLOB_OFFSET_QUERY) {
                 if tunnel.instance_id().is_none() { continue; }
                 if let Some(tx) = blob_tx.as_ref() {
                     // 分片最多约64KiB base64；大整包只允许原有 id0 路径。
@@ -992,8 +1045,10 @@ mod tests {
 
     #[test]
     fn ws_downstream_byte_limit_closes_only_the_overloaded_ws() {
-        let (out, mut frames) = mpsc::channel(8);
+        let (out, _frames) = mpsc::channel(8);
+        let (control_tx, mut control_rx) = mpsc::channel(8);
         let tunnel = Tunnel::new(out);
+        tunnel.install_control_channel(control_tx);
         let (entry, mut phone) = phone_entry();
         entry.phone_bytes.store(crate::config().max_ws_queue_bytes, Ordering::SeqCst);
         assert!(tunnel.reserve_ws(&crate::config(), 1, entry));
@@ -1003,7 +1058,7 @@ mod tests {
         assert!(matches!(tunnel.pending.lock().unwrap().get(&1), Some(Pending::Ws(entry)) if entry.phone_tx.is_none()), "拥塞流排空前保留占位");
         assert!(tunnel.pending.lock().unwrap().contains_key(&2));
         assert!(matches!(phone.try_recv(), Ok(Message::Close(Some(frame))) if u16::from(frame.code) == 1013));
-        let frame = frames.try_recv().expect("通知宿主关闭").into_data();
+        let frame = control_rx.try_recv().expect("通知宿主关闭").into_data();
         assert_eq!(frame[0], t::WS_CLOSE);
         assert!(!tunnel.is_closed());
     }
@@ -1083,8 +1138,10 @@ mod tests {
 
     #[tokio::test]
     async fn phone_disconnect_releases_blocked_writer_before_capacity() {
-        let (out, mut frames) = mpsc::channel(16);
+        let (out, _frames) = mpsc::channel(16);
+        let (control_tx, mut control_rx) = mpsc::channel(16);
         let tunnel = Tunnel::new(out);
+        tunnel.install_control_channel(control_tx);
         let (entry, phone_rx) = phone_entry();
         let bytes = entry.phone_bytes.clone();
         assert!(tunnel.reserve_ws(&crate::config(), 1, entry));
@@ -1096,9 +1153,9 @@ mod tests {
         drop(phone_io);
         tokio::time::timeout(Duration::from_secs(3), bridge).await.unwrap().unwrap();
         assert_eq!(tunnel.ws_count(), 0);
-        let close = frames.try_recv().expect("手机断开通知宿主").into_data();
+        let close = control_rx.try_recv().expect("手机断开通知宿主").into_data();
         assert_eq!(close[0], t::WS_CLOSE);
-        assert!(frames.try_recv().is_err(), "手机断开只通知宿主一次");
+        assert!(control_rx.try_recv().is_err(), "手机断开只通知宿主一次");
     }
 
     #[tokio::test]

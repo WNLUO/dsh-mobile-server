@@ -1,6 +1,7 @@
 // 2026-12-08：SSE 每设备配额改按请求出示的凭据摘要算，自报的设备标识只进日志。
 // 默认列表的上游 5xx 使用已授权镜像兜底，取消原响应并在应答结束后释放名额。
 // blob 写入由每隧道有界 worker 处理，主分发保持流量畅通。
+// offset 查询帧归同一 worker，主分发不把它当成上游请求。
 // wsOpen 逐帧排空预排队帧，失败的留在队列里，后续帧再触发重试。
 //! 按字节预算转发 HTTP / WS 帧，并管理上传错误与响应暂停恢复。
 //!
@@ -777,8 +778,8 @@ pub fn handle_tunnel_frame(tunnel: &Arc<Tunnel>, instance_id: &str, frame_type: 
             crate::mirror::note_sync_frame(instance_id, payload.len());
             crate::mirror::remember(instance_id, payload);
         }
-        // blobPut/blobDelete 已由 ws 的每连接有界文件 worker 接管。
-        t::BLOB_PUT | t::BLOB_DELETE => {}
+        // blobPut/blobDelete/blobOffsetQuery 已由 ws 的每连接有界文件 worker 接管。
+        t::BLOB_PUT | t::BLOB_DELETE | t::BLOB_OFFSET_QUERY => {}
         t::HTTP_HEAD => {
             let value = parse_json_value(payload);
             let status = value

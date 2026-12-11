@@ -1,4 +1,5 @@
 // 控制错误区分id0拒绝与请求错误，保留帧不再声明已停用的配对码载荷。
+// 分片上传的 offset 查询帧与三处帧表逐条对齐。
 'use strict';
 
 /**
@@ -44,6 +45,7 @@ const T = {
   migrate: 0x1C,       // id=0  JSON {to, at}；宿主换中转地址前在旧隧道上登记「这台搬到 to」，to 空串 = 撤销
   blobPut: 0x1D,       // id=0  旧 JSON {scope,key,creds,cipher}（空 cipher 仅刷新）；协商后 id=N 双向分片/ack，见 PROTOCOL.md
   blobDelete: 0x1E,    // id=0  JSON {scope, key} 或 {scope, keys:[...]}；宿主让中转删掉已推过的 blob
+  blobOffsetQuery: 0x1F, // id=N  JSON {}；查本连接保留的已落盘 offset，回执走 blobPut 同 id 带 query:true
 };
 
 /** 编号 → 名字的反查表。 */

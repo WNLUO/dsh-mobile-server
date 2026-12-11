@@ -1,5 +1,6 @@
 //! DSH 隧道协议 v2 —— Rust 实现。
 //! blobPut 沿用 0x1D：旧 id=0 控制帧，协商后非零 id 双向分片与回执。
+//! blobOffsetQuery 用 0x1F 查已落盘 offset，回执仍走 blobPut 并带 query:true。
 //!
 //! 线格式与 `../protocol-types.js` 定义的一致：
 //!
@@ -51,6 +52,8 @@ pub mod t {
     pub const BLOB_PUT: u8 = 0x1D;
     /// 宿主让中转删掉已推过的 blob（`{scope, key}` 或 `{scope, keys:[...]}`）。
     pub const BLOB_DELETE: u8 = 0x1E;
+    /// 查本连接保留的已落盘 offset；请求 id=N、载荷 `{}`，回执走 BLOB_PUT 同 id 带 `query:true`。
+    pub const BLOB_OFFSET_QUERY: u8 = 0x1F;
 
     /// 编号 → 名字，用于日志与排错。与 JS 侧 `TYPE_NAME` 对应。
     pub fn name(code: u8) -> Option<&'static str> {
@@ -83,6 +86,7 @@ pub mod t {
             MIGRATE => "migrate",
             BLOB_PUT => "blobPut",
             BLOB_DELETE => "blobDelete",
+            BLOB_OFFSET_QUERY => "blobOffsetQuery",
             _ => return None,
         })
     }
@@ -355,7 +359,7 @@ mod tests {
 
     #[test]
     fn every_type_has_a_name() {
-        for code in 0x01..=0x1Eu8 {
+        for code in 0x01..=0x1Fu8 {
             // 0x1A / 0x1B 已退役（离线推送改由总控负责），编号留空、不复用。
             if code == 0x1A || code == 0x1B {
                 assert!(t::name(code).is_none(), "{code:#04x} 已退役，不该再有名字");
@@ -370,5 +374,12 @@ mod tests {
     fn migrate_is_the_pinned_number() {
         assert_eq!(t::MIGRATE, 0x1C);
         assert_eq!(t::name(t::MIGRATE), Some("migrate"));
+    }
+
+    /// 查询帧号三端钉死，插件与 JS 事实源按同一个数写。
+    #[test]
+    fn blob_offset_query_is_the_pinned_number() {
+        assert_eq!(t::BLOB_OFFSET_QUERY, 0x1F);
+        assert_eq!(t::name(t::BLOB_OFFSET_QUERY), Some("blobOffsetQuery"));
     }
 }

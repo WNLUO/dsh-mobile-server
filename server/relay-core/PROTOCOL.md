@@ -40,6 +40,7 @@
 | 0x1C | migrate | 0 | JSON `{"to":"<新中转地址>","at":<毫秒>}` | 宿主断开旧隧道之前登记「我搬到 `to` 了」；`to` 为空串表示撤销这条记录。当前中转已不再据此指路（地址由总控下发），此帧保留在类型表里以兼容宿主发送 |
 | 0x1D | blobPut | 0 或 N | JSON：旧 `{scope, key, creds, cipher}`；协商分片/ack 见下节 | 宿主把用实例历史密钥（HK）加密好的历史 blob 推给中转：`scope` 为 `messages` 或 `file`，`key` 是 sessionId / fileId，`creds` 是本实例当前有效设备凭据的 `[{hash, expiresAt}]`（sha256 hex + 过期毫秒，供中转做拉取鉴权），`cipher` 是信封字节的 base64url。旧 `id=0` 仍发整包，`cipher` 为空串表示**只更新 creds/元数据**、不动已落盘的密文；没有分片回执。协商后 `id=N` 复用同一编号双向传片/回执。中转**只存密文、永不持钥、永不解密**；`BLOB_STORE` 关时旧控制帧仍直接忽略 |
 | 0x1E | blobDelete | 0 | JSON `{scope, key}` 或 `{scope, keys:[...]}` | 宿主让中转删掉已推过的 blob（会话删除 / 归档清空 / 吊销全部）。只删这条隧道自己登记的 instanceId 名下的条目 |
+| 0x1F | blobOffsetQuery | N | JSON `{}` | 查本连接保留的已落盘上传进度。中转用 `blobPut`（0x1D）同 id 回执，载荷带 `query:true`：有进度回 `ok:true,id,scope,key,offset,total,done`，没有回 `ok:false,error:"no blob upload in progress"`。老中转不认此帧也不回话，宿主按超时从零开始 |
 
 0x1A / 0x1B 已退役：离线推送改由总控负责，中转不再转发。
 
@@ -70,4 +71,15 @@
 
 失败 ack 会丢弃本次临时上传，旧的完整 blob 保持可读；宿主保留 dirty，由既有下一轮以新 id 从零重推，不做片内重传。断线或 stop 拒绝未决回执并清理临时上传，迟到的其他 id ack 忽略。
 
-临时上传在中转连续90秒未收到下一条上传命令时回收；这量的是片间空闲，不是整份上传耗时。宿主的逐片确认、发送背压与隧道存活期限仍独立生效；到期后的续片会收到从零重推的失败回执，旧完整 blob 不受影响。
+临时上传不再按片间空闲回收：连续90秒没有下一条上传命令只让 worker 停止等待，磁盘连续前缀和已 fsync 的 offset 连同一份元数据留在 worker 里，连同从首次建临时文件起算的过期时间（`BLOB_TTL`，默认30分钟）由独立清扫节拍到期清理。片间空闲不再丢进度，也不会让上传无限期占盘；隧道关闭仍立即清掉未完成的临时上传。
+
+### offset 查询与续传
+
+宿主开一轮新上传前先用 `blobOffsetQuery`（0x1F）非零 id 查一次。中转用 `blobPut`（0x1D）同 id 回 `query:true` 的回执：
+
+- 有进度：`{query:true,ok:true,id,scope,key,offset,total,done}`。`offset` 是已 `write_all` 且 `sync_data` 的字节数，`done` 表示最终片已校验并提交发布。
+- 无进度：`{query:true,ok:false,error:"no blob upload in progress"}`。
+
+回执在写盘确认之后才发；已落盘的进度即使回执因背压或隧道关闭没发出去也仍然保留，下次查询拿得到。拒绝/非法片回 `ok:false` 且不推进 offset，查询看到的还是上次落盘位置。
+
+宿主只在回执的 `scope`/`key`/`total` 都和本轮一致、`done:false` 且 `0 < offset < total` 时，复用回执里的 `id` 从该 offset 续传，首片仍带 `scope/key/creds`；`done:true` 只说明上一份已发布，新一轮仍从零开始，以免漏掉更新过的 creds。查不到进度、回执字段对不上，或老中转不认这个帧（超时无回话），都从零开始，整条上传不因此挂掉。每条隧道仍最多一条在途上传，新的从零上传会替换同隧道保留的旧进度。
