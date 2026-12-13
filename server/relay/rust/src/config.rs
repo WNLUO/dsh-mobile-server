@@ -1,3 +1,4 @@
+// 2026-12-13：新增公用中转按设备限流与连接治理配置（PUBLIC_RELAY_*，默认关，现网行为不变）。
 // 2026-12-12：新增 QUIC 旁挂试点开关（QUIC_PILOT / QUIC_CERT_PATH，默认关）。
 // 2026-12-08：新增 TUNNEL_SECRET_AUTOGEN（默认关）：无配置时生成注册密钥写进数据目录（0600）。
 // 2026-12-08：主控回包能改本机准入，主控地址只认 https 或回环，明文公网地址不落地。
@@ -300,6 +301,23 @@ pub struct Config {
     /// 只堵「冒名顶替一台正在服务的真宿主」：密钥是部署方的参数，中转不通过任何接口公开它。
     pub tunnel_register_secret: Option<String>,
 
+    // ── 公用中转：按设备限流与连接治理 ────────────────────────────
+    /// 公用中转治理开关（`PUBLIC_RELAY_LIMITS`，**默认关**）。
+    ///
+    /// 打开后才按设备令牌桶限流、限制同设备并发隧道数、按业务帧空闲断链；关着时下面三项
+    /// 都是摆设，现网自建中转的转发、心跳、背压口径一个字节都不变。
+    pub public_relay_limits: bool,
+    /// 每设备速率（字节/秒；`PUBLIC_RELAY_BYTES_PER_SEC`，默认 125000）。
+    ///
+    /// 1Mbps 按 1,000,000 bit/s 算 = 125000 字节/秒；令牌桶容量取 1 秒量，与插件侧同口径。
+    pub public_relay_bytes_per_sec: usize,
+    /// 同一设备最多同时占几条隧道（`PUBLIC_RELAY_MAX_TUNNELS_PER_DEVICE`，默认 1）。
+    pub public_relay_max_tunnels_per_device: usize,
+    /// 业务帧空闲断链（毫秒；`PUBLIC_RELAY_IDLE_TIMEOUT_MS`，默认 300000 = 5 分钟）。
+    ///
+    /// 只数业务帧：PING/PONG 只证明 socket 活着，不刷新它。到点复用现有心跳任务关链。
+    pub public_relay_idle_timeout_ms: u64,
+
     // ── QUIC 旁挂试点 ──────────────────────────────────────────────
     /// QUIC 试点开关（`QUIC_PILOT`，**默认关**）。
     ///
@@ -462,6 +480,16 @@ impl Config {
                 Ok(raw) if !raw.trim().is_empty() => Some(raw),
                 _ => None,
             },
+            // 公用中转治理：默认关，`1`/`true`/`yes` 才打开；关时下面三项完全不参与判定。
+            public_relay_limits: matches!(
+                env::var("PUBLIC_RELAY_LIMITS").unwrap_or_default().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            ),
+            // 1Mbps = 1,000,000 bit/s = 125000 字节/秒。越界报错不 clamp（与其它限额同规矩）。
+            public_relay_bytes_per_sec: positive_int("PUBLIC_RELAY_BYTES_PER_SEC", 125_000, 100_000_000)?,
+            public_relay_max_tunnels_per_device: positive_int("PUBLIC_RELAY_MAX_TUNNELS_PER_DEVICE", 1, 16)?,
+            // 5 分钟；最短 1 秒、最长 1 小时，配置错直接起不来。
+            public_relay_idle_timeout_ms: positive_int("PUBLIC_RELAY_IDLE_TIMEOUT_MS", 300_000, 3_600_000)? as u64,
             // QUIC 试点默认关；只有 `QUIC_PILOT=1` 这类显式值才绑 UDP。
             quic_pilot: matches!(
                 env::var("QUIC_PILOT").unwrap_or_default().to_ascii_lowercase().as_str(),
@@ -500,6 +528,14 @@ impl Config {
     /// 宿主经这条中转的转发全断。
     fn check_limits(&self) -> Result<(), String> {
         const FRAME_OVERHEAD: usize = 64 * 1024;
+        // 连接治理按契约就是「一台设备一条隧道」：注册表按实例 id 去重，配 2 不会真的
+        // 多出一条可服务的隧道，只会让人以为限制了别的东西。直接报错，不静默降级。
+        if self.public_relay_limits && self.public_relay_max_tunnels_per_device != 1 {
+            return Err(format!(
+                "PUBLIC_RELAY_MAX_TUNNELS_PER_DEVICE={} 不受支持：公用中转一台设备只能一条隧道，请配 1",
+                self.public_relay_max_tunnels_per_device
+            ));
+        }
         if !self.blob_store {
             return Ok(());
         }
@@ -539,6 +575,10 @@ impl Default for Config {
             debug_sync_stats: false,
             min_plugin_version: None,
             tunnel_register_secret: None,
+            public_relay_limits: false,
+            public_relay_bytes_per_sec: 125_000,
+            public_relay_max_tunnels_per_device: 1,
+            public_relay_idle_timeout_ms: 300_000,
             quic_pilot: false,
             quic_cert_path: None,
             mirror_cache: true,
@@ -643,6 +683,10 @@ mod tests {
         assert_eq!(config.max_blob_total_bytes, 512 * 1024 * 1024);
         assert_eq!(config.blob_ttl_seconds, 604_800, "blob 默认 7 天");
         assert!(config.tunnel_register_secret.is_none(), "注册密钥默认不校验");
+        assert!(!config.public_relay_limits, "公用中转治理默认关，现网行为不变");
+        assert_eq!(config.public_relay_bytes_per_sec, 125_000, "默认 1Mbps = 125000 字节/秒");
+        assert_eq!(config.public_relay_max_tunnels_per_device, 1, "默认同设备一条隧道");
+        assert_eq!(config.public_relay_idle_timeout_ms, 300_000, "默认业务帧空闲 5 分钟");
     }
 
     /// 单条 blob 上限必须装得进一帧：装不下是**启动失败**，不是静默丢帧。
@@ -666,6 +710,19 @@ mod tests {
         config.max_blob_bytes = 5 * 1024 * 1024;
         config.max_frame_bytes = 4 * 1024 * 1024;
         assert!(config.check_limits().is_err(), "帧上限压小时同样要报错");
+    }
+
+    /// 连接上限按契约钉死在 1；开关关时这一项根本用不上，配什么都该照旧启动。
+    #[test]
+    fn public_relay_tunnel_limit_accepts_only_one_when_enabled() {
+        let mut config = Config::default();
+        config.public_relay_max_tunnels_per_device = 8;
+        assert!(config.check_limits().is_ok(), "开关关时这一项是摆设");
+
+        config.public_relay_limits = true;
+        assert!(config.check_limits().is_err(), "配 8 会让人误以为能多开，必须起不来");
+        config.public_relay_max_tunnels_per_device = 1;
+        assert!(config.check_limits().is_ok(), "契约值 1 必须能启动");
     }
 
     /// 自动生成的密钥只写一次、权限 0600，重启沿用同一份——宿主不用跟着改。

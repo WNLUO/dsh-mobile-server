@@ -1,3 +1,4 @@
+// 2026-12-13：公用中转按设备令牌桶限流（读写同桶）与重连接续，开关默认关。
 // 控制帧走独立有界队列并优先投递；帧滞留或长时间无有效投递按 stale 关链。
 // 隧道心跳 PING/PONG 与控制帧同口径放行积压门槛，普通数据预算保持不变。
 //! 管理单条隧道、转发名额与双向排队字节预算。
@@ -151,6 +152,8 @@ pub struct Tunnel {
     /// 关链时打断读循环的通知。只置 `closed` 不够：读循环阻塞在 source.next() 上，
     /// 没人看标志位，日志说终止了连接却还挂着。
     kill_tx: std::sync::Mutex<Option<oneshot::Sender<String>>>,
+    /// 公用中转的按设备令牌桶。开关关时永远是 None，一行判定都不做。
+    rate_bucket: std::sync::Mutex<Option<TokenBucket>>,
 }
 
 #[derive(Default)]
@@ -194,6 +197,40 @@ pub fn pong_watchdog_should_kill(
     backpressured: bool,
 ) -> bool {
     !backpressured && now_ms.saturating_sub(last_pong_ms) > timeout_ms
+}
+
+/// 按设备令牌桶：容量 = 1 秒速率，按字节扣减，单调时钟线性补充。
+///
+/// 只做纯判定，不碰时钟以外的状态；读写两侧共用同一个桶（挂在隧道上，一条隧道只属于
+/// 一台设备），所以一台设备上下行加起来也只拿到配置的那一份带宽。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBucket {
+    tokens: u64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    pub fn new(capacity: u64, now: Instant) -> Self {
+        Self { tokens: capacity, last: now }
+    }
+
+    /// 取走 `bytes` 个令牌；不够就一个也不扣并返回 false（调用方按现有背压口径拒这一帧）。
+    pub fn try_take(&mut self, bytes: usize, rate: u64, capacity: u64, now: Instant) -> bool {
+        if now > self.last {
+            let elapsed_ns = now.duration_since(self.last).as_nanos();
+            let refill = (elapsed_ns.saturating_mul(rate as u128) / 1_000_000_000)
+                .min(u64::MAX as u128) as u64;
+            self.tokens = self.tokens.saturating_add(refill).min(capacity);
+            self.last = now;
+        }
+        let bytes = bytes as u64;
+        if bytes <= self.tokens {
+            self.tokens -= bytes;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// 隧道发往宿主方向的积压上限（与 Node 版同名常量）。
@@ -242,6 +279,7 @@ impl Tunnel {
             last_data_delivery: std::sync::Mutex::new(Instant::now()),
             delivery_busy: AtomicBool::new(false),
             kill_tx: std::sync::Mutex::new(None),
+            rate_bucket: std::sync::Mutex::new(None),
         })
     }
 
@@ -271,6 +309,38 @@ impl Tunnel {
             None
         } else {
             Some(current.clone())
+        }
+    }
+
+    /// 公用中转按设备限流：扣掉这一帧的字节数，不够就一个也不扣、返回 false。
+    ///
+    /// 开关关时恒为 true，现网自建中转一行判定都不做。一条隧道只绑一个实例，桶挂在
+    /// 隧道上就等于按实例 id 分桶；读写两侧都调它，合起来只占配置的那一份带宽。
+    pub fn take_device_bytes(&self, bytes: usize) -> bool {
+        self.take_device_bytes_with(bytes, &crate::config())
+    }
+
+    /// 同上，配置显式传入，给守卫用。
+    pub(crate) fn take_device_bytes_with(&self, bytes: usize, config: &Config) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if !config.public_relay_limits {
+            return true;
+        }
+        let rate = config.public_relay_bytes_per_sec as u64;
+        let capacity = rate.max(1);
+        let now = Instant::now();
+        let mut guard = self.rate_bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = guard.get_or_insert_with(|| TokenBucket::new(capacity, now));
+        bucket.try_take(bytes, rate, capacity, now)
+    }
+
+    /// 同一设备重连时接住旧连接的令牌余量，避免断一下就刷满一个新桶。
+    pub fn adopt_rate_bucket(&self, old: &Tunnel) {
+        let carried = *old.rate_bucket.lock().unwrap_or_else(|e| e.into_inner());
+        if carried.is_some() {
+            *self.rate_bucket.lock().unwrap_or_else(|e| e.into_inner()) = carried;
         }
     }
 
@@ -505,6 +575,11 @@ impl Tunnel {
     /// 返回 false 表示**这一帧**没发出去（积压超限或隧道已断），只让本次请求失败，
     /// 不断开整条隧道：一个慢手机不该打断同一条隧道上其它设备与请求。
     pub fn send_frame(&self, frame_type: u8, id: u64, payload: Payload) -> bool {
+        self.send_frame_with_config(frame_type, id, payload, &crate::config())
+    }
+
+    /// 与 `send_frame` 同逻辑，配置显式传入，给守卫用（不改进程级 OnceLock）。
+    fn send_frame_with_config(&self, frame_type: u8, id: u64, payload: Payload, config: &Config) -> bool {
         if self.is_closed() {
             return false;
         }
@@ -514,6 +589,11 @@ impl Tunnel {
         }
         let frame = encode_frame(frame_type, id as u32, &payload);
         let len = frame.len() as i64;
+        // 公用中转：数据帧按设备扣令牌，超额跟背压一样只拒这一帧、不关隧道；
+        // 控制帧与心跳不占额度，拥塞时仍照旧放行。
+        if !control && !self.take_device_bytes_with(frame.len(), config) {
+            return false;
+        }
         if !control && self.backlog() + len > MAX_TUNNEL_BUFFERED_BYTES {
             return false;
         }
@@ -621,12 +701,48 @@ impl TunnelSlot {
     pub fn register(&self, instance_id: &str, tunnel: Arc<Tunnel>) -> Option<Arc<Tunnel>> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let previous = map.insert(instance_id.trim().to_string(), tunnel.clone());
+        if let Some(old) = previous.as_ref() {
+            if !Arc::ptr_eq(old, &tunnel) {
+                tunnel.adopt_rate_bucket(old);
+            }
+        }
         // 返回值只表示「原来那条」，**跟自己指针相同就当作没有**：宿主断了会重新发
         // register，那是同一条连接重报家门，不该把自己标记关闭。
         match previous {
             Some(old) if Arc::ptr_eq(&old, &tunnel) => None,
             other => other,
         }
+    }
+
+    /// 公用中转连接治理版 `register`：同一设备只留一条活隧道。
+    ///
+    /// 表本身按实例 id 去重，新连接顶掉旧连接；开关打开时被顶掉的那条**当场 kill**，
+    /// 保证任何时刻一台设备最多一条（空连接还没身份，仍由注册超时收尾）。开关关着时
+    /// 一行都不多做，旧连接仍由 ws.rs 自己的收尾分支处理，现网语义不变。
+    pub fn register_with_config(
+        &self,
+        instance_id: &str,
+        tunnel: Arc<Tunnel>,
+        config: &Config,
+    ) -> Option<Arc<Tunnel>> {
+        let previous = self.register(instance_id, tunnel);
+        if config.public_relay_limits && config.public_relay_max_tunnels_per_device <= 1 {
+            if let Some(old) = previous.as_ref() {
+                old.kill("replaced by another tunnel of the same device");
+            }
+        }
+        previous
+    }
+
+    /// 这台设备当前有几条活隧道（公用中转连接治理的核对口径，0 或 1）。
+    pub fn live_count_for(&self, instance_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id.trim())
+            .filter(|tunnel| !tunnel.is_closed())
+            .map(|_| 1)
+            .unwrap_or(0)
     }
 
     /// 只有当 `tunnel` 仍是这个实例绑着的那条时才移除。
@@ -1091,6 +1207,112 @@ mod tests {
         let before = Instant::now();
         interval.tick().await;
         assert!(before.elapsed() >= period / 2, "重新武装后不能立刻打死新连接");
+    }
+
+    /// 1Mbps = 125000 字节/秒，桶容量 1 秒量；不够就一个令牌都不扣。
+    #[test]
+    fn token_bucket_capacity_and_refill_use_one_second_of_credit() {
+        let rate = 125_000u64;
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(rate, now);
+        assert!(bucket.try_take(rate as usize, rate, rate, now));
+        assert!(!bucket.try_take(1, rate, rate, now), "满桶放完一分不给");
+        // 400ms 补 40%：50000 字节。不能按 1024 进制补，也不能补满。
+        let later = now + Duration::from_millis(400);
+        assert!(bucket.try_take(50_000, rate, rate, later));
+        assert!(!bucket.try_take(1, rate, rate, later), "补多少只能取多少");
+        // 长时间不用也只补到容量，不会攒出无限突发。
+        let much_later = later + Duration::from_secs(10);
+        assert!(bucket.try_take(rate as usize, rate, rate, much_later));
+        assert!(!bucket.try_take(1, rate, rate, much_later), "桶顶就是 1 秒量");
+    }
+
+    /// 开关默认关：就算配置里带着速率，一行令牌都不扣，现网自建中转照旧全速。
+    #[test]
+    fn public_relay_limits_default_to_unlimited() {
+        let config = Config::default();
+        assert!(!config.public_relay_limits, "默认必须关");
+        let (tx, _rx) = mpsc::channel::<OutFrame>(16);
+        let device = Tunnel::new(tx);
+        assert!(device.take_device_bytes_with(10 * 1024 * 1024, &config));
+        assert!(device.take_device_bytes_with(10 * 1024 * 1024, &config));
+        assert!(
+            device.send_frame_with_config(t::HTTP_BODY, 1, Payload::Bytes(vec![7; 1_000_000]), &config),
+            "开关关着时数据帧不受限"
+        );
+    }
+
+    /// 开启后每台设备自己的桶独立；读写两侧共用同一个桶，控制帧照旧不占额度。
+    #[test]
+    fn public_relay_rate_is_per_device_and_charges_both_directions() {
+        let mut config = Config::default();
+        config.public_relay_limits = true;
+        let (tx, _rx) = mpsc::channel::<OutFrame>(16);
+        let device_a = Tunnel::new(tx);
+        let device_b = tunnel();
+
+        // 读侧扣满 A 的桶，B 不受影响（按设备分桶，不是全局共享）。
+        assert!(device_a.take_device_bytes_with(125_000, &config));
+        // 一毫秒补 125 字节，这里要用明显大于补速率的量，别把 8 微秒的补充当成放行。
+        assert!(!device_a.take_device_bytes_with(100_000, &config));
+        assert!(device_b.take_device_bytes_with(125_000, &config), "另一台设备有自己那份额度");
+
+        // 写侧（发往宿主）用的也是同一个桶：A 再发一帧大帧就被拒，心跳仍放行。
+        assert!(!device_a.send_frame_with_config(
+            t::HTTP_CHUNK, 1, Payload::Bytes(vec![7; 100_000]), &config
+        ), "上行也要受同一个桶约束");
+        assert!(device_a.send_frame_with_config(t::PING, 0, Payload::Empty, &config), "心跳不占额度");
+        assert!(!device_a.is_closed(), "限流只拒这一帧，不关隧道");
+    }
+
+    /// 同设备重连接住旧桶余量：断一下不能把已经用掉的额度刷回来。
+    #[test]
+    fn public_relay_reconnect_carries_the_device_bucket() {
+        let mut config = Config::default();
+        config.public_relay_limits = true;
+        let old = tunnel();
+        assert!(old.take_device_bytes_with(125_000, &config), "先把这台设备的桶用完");
+        let new_tunnel = tunnel();
+        assert!(new_tunnel.take_device_bytes_with(100_000, &config), "新连接本来有满桶");
+
+        let slot = TunnelSlot::new();
+        slot.register("inst-a", old.clone());
+        slot.register("inst-a", new_tunnel.clone());
+        assert!(!new_tunnel.take_device_bytes_with(100_000, &config), "重连后不能刷出新额度");
+        assert!(tunnel().take_device_bytes_with(100_000, &config), "别的设备仍是满桶");
+    }
+
+    /// 同一设备第二条连接上来时旧的那条当场关闭：任何时刻只剩一条，空连接同理由注册超时收尾。
+    #[test]
+    fn public_relay_keeps_only_one_live_tunnel_per_device() {
+        let mut config = Config::default();
+        config.public_relay_limits = true;
+        let slot = TunnelSlot::new();
+        let first = tunnel();
+        let second = tunnel();
+        assert!(slot.register_with_config("inst-a", first.clone(), &config).is_none());
+        assert_eq!(slot.live_count_for("inst-a"), 1);
+        assert!(Arc::ptr_eq(
+            &slot.register_with_config("inst-a", second.clone(), &config).unwrap(),
+            &first
+        ));
+        assert!(first.is_closed(), "被顶掉的旧隧道立刻关闭，不许两条并存");
+        assert_eq!(slot.live_count_for("inst-a"), 1, "第二条接管后仍只有一条");
+        assert!(!second.is_closed());
+
+        // 别的设备一条都不动。
+        let other = tunnel();
+        slot.register_with_config("inst-b", other.clone(), &config);
+        assert_eq!(slot.live_count_for("inst-b"), 1);
+        assert!(!other.is_closed());
+
+        // 开关关着时保持现网语义：顶掉但不在 register 里 kill，仍由 ws.rs 收尾。
+        let off = Config::default();
+        let slot_off = TunnelSlot::new();
+        let a = tunnel();
+        slot_off.register_with_config("inst-a", a.clone(), &off);
+        slot_off.register_with_config("inst-a", tunnel(), &off);
+        assert!(!a.is_closed(), "默认关时不改现有重连语义");
     }
 }
 

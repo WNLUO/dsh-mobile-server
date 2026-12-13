@@ -1,3 +1,4 @@
+// 2026-12-13：公用中转按设备限流拒帧，沿用现有背压的「只败这一条、不关隧道」收尾。
 // 2026-12-08：SSE 每设备配额改按请求出示的凭据摘要算，自报的设备标识只进日志。
 // 默认列表的上游 5xx 使用已授权镜像兜底，取消原响应并在应答结束后释放名额。
 // blob 写入由每隧道有界 worker 处理，主分发保持流量畅通。
@@ -927,6 +928,27 @@ pub(crate) fn close_phone_ws(tunnel: &Arc<Tunnel>, id: u64, code: u16, reason: &
     }
 }
 
+/// 公用中转限流拒帧：按现有背压口径让受影响的这一条就地失败，不关整条隧道。
+///
+/// 丢掉一半 chunk 会让手机收到截断的响应，所以拒帧时必须把那条 pending 收尾：
+/// HTTP 发取消 + 错误终局（和 response byte/slot limit 同一路径），手机 WS 则按 1013
+/// 背压关闭。SYNC 这类不直接挂在请求上的帧丢掉即可。
+pub fn reject_rate_limited_frame(tunnel: &Arc<Tunnel>, frame_type: u8, id: u64) {
+    log(format!("device rate limit id={id}: refusing frame {frame_type:#04x}"));
+    match frame_type {
+        t::HTTP_HEAD | t::HTTP_CHUNK | t::HTTP_END | t::HTTP_ERROR => {
+            tunnel.send_frame(t::HTTP_CANCEL, id, Payload::Empty);
+            if let Some(sender) = take_response_sender(tunnel, id) {
+                send_terminal(sender, ResponseChunk::Error("device rate limit exceeded".to_string()));
+            }
+        }
+        t::WS_OPEN | t::WS_TEXT | t::WS_BINARY | t::WS_CLOSE | t::WS_ERROR => {
+            close_phone_ws(tunnel, id, 1013, "device rate limit exceeded");
+        }
+        _ => {}
+    }
+}
+
 /// 隧道断开或被取代时，把这条隧道上还没结束的请求一次性失败掉。
 ///
 /// 不清理的后果是这些条目永久留在 pending 里：HTTP 响应永不结束、手机 WS 停在 OPEN，
@@ -1324,5 +1346,22 @@ mod tests {
             .backlog
             .store(TUNNEL_FEED_HIGH_WATER_BYTES - 1, Ordering::SeqCst);
         assert!(wait_for_feed_room(&tunnel, 50).await);
+    }
+
+    /// 限流拒帧走的是背压同一条收尾：这一条 HTTP 请求失败，隧道与其它条目不受影响。
+    #[test]
+    fn rate_limited_frame_fails_only_the_affected_request() {
+        let (out, mut frames) = mpsc::channel(8);
+        let tunnel = Tunnel::new(out);
+        let (mut chunks, _bytes) = response_entry(&tunnel, 1);
+        reject_rate_limited_frame(&tunnel, t::HTTP_CHUNK, 1);
+
+        assert!(matches!(chunks.try_recv(), Ok(ResponseChunk::Error(message)) if message.contains("rate limit")));
+        assert_eq!(
+            frames.try_recv().unwrap().into_data().to_vec(),
+            dsh_relay_protocol::encode_frame(t::HTTP_CANCEL, 1, &Payload::Empty),
+            "必须让宿主停止这一条，而不是留半截响应"
+        );
+        assert!(!tunnel.is_closed(), "限流不关隧道");
     }
 }

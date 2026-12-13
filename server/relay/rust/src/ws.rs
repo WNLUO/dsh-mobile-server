@@ -1,3 +1,4 @@
+// 2026-12-13：公用中转按设备限流（读侧扣桶/拒帧）与业务帧空闲断链，开关默认关。
 // 控制帧走独立有界队列并优先投递；帧滞留或长时间无有效投递按 stale 关链。
 // 2026-12-08：注册回执加 tunnelAuth（secret / none），把「这次连接校验过没有」告诉宿主。
 // 2026-12-08：WS 显式限帧、实例号限长、在线隧道数设上限；握手准入带上设备标识。
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dsh_relay_protocol::{encode_close_payload, t, DecodeOutcome, FrameDecoder, Payload};
+use dsh_relay_protocol::{encode_close_payload, t, DecodeOutcome, FrameDecoder, Payload, HEADER_LEN};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
@@ -57,6 +58,29 @@ const MAX_ONLINE_TUNNELS: usize = 65_536;
 
 pub fn unregistered_timeouts() -> u64 {
     UNREGISTERED_TIMEOUTS.load(Ordering::Relaxed)
+}
+
+/// 公用中转业务帧空闲断链的判定（纯函数，守卫可直接喂时钟）。
+///
+/// 只有开关打开、这条隧道已经自报家门、且距最近一个业务帧超过阈值才成立。
+/// PING/PONG 走过时不会推进 `last_business_ms`，所以纯心跳不会把空闲连接救回来。
+pub(crate) fn business_idle_reached(
+    now_ms: i64,
+    last_business_ms: i64,
+    timeout_ms: i64,
+    enabled: bool,
+    registered: bool,
+) -> bool {
+    enabled && registered && now_ms.saturating_sub(last_business_ms) > timeout_ms
+}
+
+/// 读侧收下一帧宿主数据前的按设备扣费（帧头 + 载荷）。配置显式传入，给守卫用。
+pub(crate) fn read_frame_charges_device(
+    tunnel: &Arc<Tunnel>,
+    payload_len: usize,
+    config: &crate::config::Config,
+) -> bool {
+    tunnel.take_device_bytes_with(HEADER_LEN + payload_len, config)
 }
 
 /// 注册回执的载荷。
@@ -298,6 +322,9 @@ pub async fn accept_tunnel(
 
     let (mut sink, mut source) = ws.split();
     let last_pong = Arc::new(AtomicI64::new(now_ms()));
+    // 业务帧最近活跃时刻：ping/pong 不刷新它，只由真正的数据帧推进。
+    // 公用中转的空闲断链复用下面这条心跳任务，不另起一套定时器。
+    let last_business_ms = Arc::new(AtomicI64::new(now_ms()));
     // 关隧道那一刻要能一眼看出「哪台、活了多久、为什么关」。以前只打一句
     // `tunnel closed`，真机上一天断十几次也分不清是中转踢的、被新连接顶掉的，
     // 还是对面悄悄消失——每次都要两边日志对着猜。
@@ -308,6 +335,7 @@ pub async fn accept_tunnel(
     // 帧一取出就算离开队列；真正写进 socket 才归还积压并刷新投递探针。
     let backlog = tunnel.backlog_handle();
     let tunnel_for_write = tunnel.clone();
+    let business_for_write = last_business_ms.clone();
     let writer = tokio::spawn(async move {
         loop {
             let (frame, control) = tokio::select! {
@@ -330,6 +358,7 @@ pub async fn accept_tunnel(
             tunnel_for_write.set_delivery_busy(false);
             if !control {
                 tunnel_for_write.note_data_delivery();
+                business_for_write.store(now_ms(), Ordering::SeqCst);
             }
             if len > 0 {
                 backlog.fetch_sub(len as i64, Ordering::SeqCst);
@@ -350,6 +379,7 @@ pub async fn accept_tunnel(
     let heartbeat = {
         let tunnel = tunnel.clone();
         let last_pong = last_pong.clone();
+        let last_business = last_business_ms.clone();
         let config = crate::config();
         tokio::spawn(async move {
             let period = Duration::from_millis(config.tunnel_heartbeat_ms);
@@ -362,6 +392,18 @@ pub async fn accept_tunnel(
                     break;
                 }
                 let now = Instant::now();
+                // 公用中转：只看业务帧的空闲时长。ping/pong 一直有，不算「在用」；
+                // 没自报家门的空连接由注册超时先收尾，这里只管已登记的设备。
+                if business_idle_reached(
+                    now_ms(),
+                    last_business.load(Ordering::SeqCst),
+                    config.public_relay_idle_timeout_ms as i64,
+                    config.public_relay_limits,
+                    tunnel.instance_id().is_some(),
+                ) {
+                    tunnel.kill("business frame idle timeout");
+                    break;
+                }
                 let (oldest, data_pending, writing, last_delivery) = tunnel.delivery_snapshot();
                 if oldest.map(|at| frame_is_stale(at, now, sojourn)).unwrap_or(false) {
                     tunnel.kill("frame sojourn timeout");
@@ -640,7 +682,7 @@ pub async fn accept_tunnel(
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         break 'tunnel Some("too many online tunnels".to_string());
                     }
-                    if let Some(previous) = slot.register(&instance_id, tunnel.clone()) {
+                    if let Some(previous) = slot.register_with_config(&instance_id, tunnel.clone(), &crate::config()) {
                         // 同一台机器的重连：新连接直接赢，把旧的收掉。
                         //
                         // **顺序要紧**：表里已经换成新连接了，这里只处理旧连接自己的收尾
@@ -669,6 +711,13 @@ pub async fn accept_tunnel(
                 }
                 continue;
             }
+            // 公用中转：读侧也按设备扣令牌（帧头 + 载荷），和发往宿主的写侧共用同一个桶。
+            // 超额按现有背压口径只拒这一帧：让受影响的请求/WS 就地失败，隧道与别的设备照旧。
+            if !read_frame_charges_device(&tunnel, payload.len(), &crate::config()) {
+                crate::proxy::reject_rate_limited_frame(&tunnel, frame_type, id as u64);
+                continue;
+            }
+            last_business_ms.store(now_ms(), Ordering::SeqCst);
             crate::proxy::handle_tunnel_frame(&tunnel, &instance_label, frame_type, id as u64, &payload);
         }
     };
@@ -1234,6 +1283,31 @@ mod tests {
         assert_eq!(registration_auth(Some("s3cret"), "s3cret"), Some("secret"));
         assert_eq!(registration_auth(Some("s3cret"), ""), None);
         assert_eq!(registration_auth(Some("s3cret"), "s3cres"), None, "配了密钥就必须完全一致");
+    }
+
+    /// 空闲断链只在开关打开且已登记时生效；纯心跳（pong 一直刷新）不顶用。
+    #[test]
+    fn business_idle_timeout_is_config_gated_and_ignores_pongs() {
+        let now = 300_001i64;
+        let last_business = 0i64; // 五分钟没业务帧，pong 再来多少次也不更新它
+        assert!(!business_idle_reached(now, last_business, 300_000, false, true), "默认关时绝不因空闲断链");
+        assert!(!business_idle_reached(now, last_business, 300_000, true, false), "还没自报家门由注册超时收尾");
+        assert!(!business_idle_reached(now, now - 1_000, 300_000, true, true), "有业务帧就还活着");
+        assert!(business_idle_reached(now, last_business, 300_000, true, true), "超过阈值必须断开");
+    }
+
+    /// 读侧收帧同样扣这台设备的桶；开关关时一分不扣。
+    #[test]
+    fn read_frames_charge_the_device_bucket_only_when_enabled() {
+        let (tx, _rx) = mpsc::channel(8);
+        let tunnel = Tunnel::new(tx);
+        let off = crate::config::Config::default();
+        assert!(read_frame_charges_device(&tunnel, 200_000, &off), "默认关时读侧不扣费");
+
+        let mut on = off;
+        on.public_relay_limits = true;
+        assert!(read_frame_charges_device(&tunnel, 125_000 - HEADER_LEN, &on), "容量就是 1 秒量");
+        assert!(!read_frame_charges_device(&tunnel, 100_000, &on), "读侧超额必须拒帧");
     }
 }
 
