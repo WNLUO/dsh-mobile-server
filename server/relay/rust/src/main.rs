@@ -1,3 +1,4 @@
+// 2026-12-18：自更新记账挪到配置解析 / 控制台初始化之前，起不来的新版本也能被回滚。
 // 2026-12-12：QUIC 试点旁挂（默认关），UDP 绑定失败只告警，不影响 TCP/WSS。
 // 2026-12-08：启动时解析隧道注册密钥（可选 TUNNEL_SECRET_AUTOGEN 生成并落盘）。
 // 2026-12-08：控制台初始化失败改为直接退出（不再退化为放行一切的纯转发）；主控地址只认 https/回环。
@@ -11,7 +12,8 @@
 //!
 //! 启动顺序里有一件事是「先绑端口、再自检」：如果上一次升级换上去的新版本需要被验证，
 //! 得先把服务跑起来、自己问自己一句 `/healthz`，才谈得上「它到底行不行」。绑不上端口
-//! 的版本会自己死掉，那由下一轮启动的记账兜住（见 `selfupdate`）。
+//! 的版本会自己死掉，那由下一轮启动的记账兜住（见 `selfupdate`）——所以记账要排在
+//! 配置解析、控制台初始化与绑端口**之前**，见下面 `note_start` 那一段。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +43,37 @@ async fn main() {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("data"));
+
+    // 升级状态：是不是有一个换了上去、还没验证过的新版本在等这次启动。
+    //
+    // **记账必须排在下面每一个 `exit(1)` 之前**：新版本起不来的最常见形态恰恰是
+    // 「配置解析失败、注册密钥落不了盘、控制台初始化失败」——那些分支都在这行之后退出，
+    // 记账晚一步，盘上的 attempts 就永远是 0，「同一版本连续两次没验明就换回上一版」
+    // 这条判据永不成立，进程管理器只会把同一个坏文件无限拉起。data_dir 在解析 `Config`
+    // 之前就能算出来，正是为了这件事；`--version` 在上面已经返回，试跑不会污染这次记账。
+    let paths = Paths {
+        exe: std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("dsh-relay")),
+        data_dir: data_dir.clone(),
+    };
+    let startup = selfupdate::note_start(&paths, env!("CARGO_PKG_VERSION"));
+    // 回滚判定同样排在任何初始化之前：该回滚的版本正是「这一版在这台机器上起不来」的那个，
+    // 没必要先把它的配置、控制台、blob 仓库都跑一遍再换文件。
+    match &startup {
+        Startup::Revert { pending } => {
+            selfupdate::revert(&paths, pending, "同一版本连续两次启动都没验明");
+            std::process::exit(selfupdate::EXIT_RESTART);
+        }
+        Startup::Stranded { pending } => {
+            log(format!(
+                "盘上记着待验证的升级 {pending}，但这次起来的是 {}；已停止后续自动更新",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+        Startup::Stopped { reason } => {
+            log(format!("上一次自动更新失败过（{reason}），本轮不再自动升级"));
+        }
+        _ => {}
+    }
 
     let mut config = match Config::from_env() {
         Ok(config) => config,
@@ -178,15 +211,6 @@ async fn main() {
         }
     }
 
-    // 升级状态：是不是有一个换了上去、还没验证过的新版本在等这次启动。
-    // 记账必须在绑定端口**之前**落盘：一个绑不上端口就死的版本，要靠这一次记账
-    // 才能在下一次启动时被认出来。
-    let paths = Paths {
-        exe: std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("dsh-relay")),
-        data_dir: data_dir.clone(),
-    };
-    let startup = selfupdate::note_start(&paths, env!("CARGO_PKG_VERSION"));
-
     let listener = match tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -228,37 +252,20 @@ async fn main() {
         Err(message) => log(format!("警告：QUIC 试点未启动（{message}）；TCP/WSS 主链路不受影响")),
     }
 
-    match startup {
-        Startup::Verify => {
-            // 换上去的新版本第一次起来。**能不能答**才叫起来了，绑上端口不算。
-            let ok = selfupdate::probe_health(&config.host, config.port).await;
-            if ok {
-                selfupdate::confirm(&paths, env!("CARGO_PKG_VERSION"));
-                log(format!(
-                    "自动更新到 {} 成功（/healthz 已能应答）",
-                    env!("CARGO_PKG_VERSION")
-                ));
-            } else {
-                let pending = env!("CARGO_PKG_VERSION").to_string();
-                selfupdate::revert(&paths, &pending, "启动后 /healthz 拿不到 200");
-                std::process::exit(selfupdate::EXIT_RESTART);
-            }
-        }
-        Startup::Confirmed => {}
-        Startup::Stranded { pending } => {
+    if matches!(startup, Startup::Verify) {
+        // 换上去的新版本第一次起来。**能不能答**才叫起来了，绑上端口不算。
+        let ok = selfupdate::probe_health(&config.host, config.port).await;
+        if ok {
+            selfupdate::confirm(&paths, env!("CARGO_PKG_VERSION"));
             log(format!(
-                "盘上记着待验证的升级 {pending}，但这次起来的是 {}；已停止后续自动更新",
+                "自动更新到 {} 成功（/healthz 已能应答）",
                 env!("CARGO_PKG_VERSION")
             ));
-        }
-        Startup::Revert { pending } => {
-            selfupdate::revert(&paths, &pending, "同一版本连续两次启动都没验明");
+        } else {
+            let pending = env!("CARGO_PKG_VERSION").to_string();
+            selfupdate::revert(&paths, &pending, "启动后 /healthz 拿不到 200");
             std::process::exit(selfupdate::EXIT_RESTART);
         }
-        Startup::Stopped { reason } => {
-            log(format!("上一次自动更新失败过（{reason}），本轮不再自动升级"));
-        }
-        Startup::Idle => {}
     }
 
     if config.self_update {

@@ -1,3 +1,5 @@
+// 2026-12-18：重连接管旧隧道改走 kill（打断旧读循环）；心跳判死改用单调钟；
+// 手机 WS 的 wsUpgrade 挪到 101 之前，被拒回 503 而不是裸 1006。
 // 2026-12-13：公用中转按设备限流（读侧扣桶/拒帧）与业务帧空闲断链，开关默认关。
 // 控制帧走独立有界队列并优先投递；帧滞留或长时间无有效投递按 stale 关链。
 // 2026-12-08：注册回执加 tunnelAuth（secret / none），把「这次连接校验过没有」告诉宿主。
@@ -64,6 +66,7 @@ pub fn unregistered_timeouts() -> u64 {
 ///
 /// 只有开关打开、这条隧道已经自报家门、且距最近一个业务帧超过阈值才成立。
 /// PING/PONG 走过时不会推进 `last_business_ms`，所以纯心跳不会把空闲连接救回来。
+/// 两个时刻都是**单调经过毫秒**（见 `monotonic_ms`），不是墙钟。
 pub(crate) fn business_idle_reached(
     now_ms: i64,
     last_business_ms: i64,
@@ -72,6 +75,15 @@ pub(crate) fn business_idle_reached(
     registered: bool,
 ) -> bool {
     enabled && registered && now_ms.saturating_sub(last_business_ms) > timeout_ms
+}
+
+/// 判死用的单调毫秒：从这条连接自己的零点起算。
+///
+/// 不能读墙钟：NTP/chrony 校正、虚拟机快照恢复、人工改时间都会让墙钟跳步，向前跳会把
+/// 在线隧道一起判死，向后跳让判死窗口整段失灵。宿主侧量同一件事用的是单调时钟
+/// （`performance.now()`），同文件另外两个判死探针（帧滞留、有效投递）也吃 `Instant`。
+fn monotonic_ms(epoch: Instant) -> i64 {
+    epoch.elapsed().as_millis() as i64
 }
 
 /// 读侧收下一帧宿主数据前的按设备扣费（帧头 + 载荷）。配置显式传入，给守卫用。
@@ -267,6 +279,19 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// 同一实例重连：新连接已经进表，把旧连接真正收掉。
+///
+/// **必须走 `kill`，不能只 `mark_closed`**：旧的读循环正阻塞在 `source.next()` 上，标志位
+/// 没有任何东西去看它；心跳任务看到 closed 会自己退出，写任务没帧可写也停在 recv 上，于是
+/// 那个读循环 future、写任务、开着 blob 仓库时每隧道一个的上传 worker 与 socket 全都留到
+/// 进程重启，而且它已不在隧道表里，`/status` 与日志都看不出这一份。kill 的 oneshot 才会
+/// 当场把读循环叫醒，由它自己的收尾分支把任务与 fd 还回来。
+fn retire_replaced_tunnel(previous: &Arc<Tunnel>) {
+    previous.kill("replaced by a newer tunnel of the same instance");
+    // 在途请求不必等旧连接的收尾跑起来：这里直接按「上游没了」失败掉。
+    crate::proxy::fail_all_pending(previous, "replaced");
+}
+
 /// 接管一条宿主隧道。
 pub async fn accept_tunnel(
     reader: WsReader,
@@ -321,10 +346,12 @@ pub async fn accept_tunnel(
     ));
 
     let (mut sink, mut source) = ws.split();
-    let last_pong = Arc::new(AtomicI64::new(now_ms()));
+    // 这条连接自己的单调零点：下面所有判死时刻都是「离它多少毫秒」。
+    let clock = Instant::now();
+    let last_pong = Arc::new(AtomicI64::new(0));
     // 业务帧最近活跃时刻：ping/pong 不刷新它，只由真正的数据帧推进。
     // 公用中转的空闲断链复用下面这条心跳任务，不另起一套定时器。
-    let last_business_ms = Arc::new(AtomicI64::new(now_ms()));
+    let last_business_ms = Arc::new(AtomicI64::new(0));
     // 关隧道那一刻要能一眼看出「哪台、活了多久、为什么关」。以前只打一句
     // `tunnel closed`，真机上一天断十几次也分不清是中转踢的、被新连接顶掉的，
     // 还是对面悄悄消失——每次都要两边日志对着猜。
@@ -358,7 +385,7 @@ pub async fn accept_tunnel(
             tunnel_for_write.set_delivery_busy(false);
             if !control {
                 tunnel_for_write.note_data_delivery();
-                business_for_write.store(now_ms(), Ordering::SeqCst);
+                business_for_write.store(monotonic_ms(clock), Ordering::SeqCst);
             }
             if len > 0 {
                 backlog.fetch_sub(len as i64, Ordering::SeqCst);
@@ -395,7 +422,7 @@ pub async fn accept_tunnel(
                 // 公用中转：只看业务帧的空闲时长。ping/pong 一直有，不算「在用」；
                 // 没自报家门的空连接由注册超时先收尾，这里只管已登记的设备。
                 if business_idle_reached(
-                    now_ms(),
+                    monotonic_ms(clock),
                     last_business.load(Ordering::SeqCst),
                     config.public_relay_idle_timeout_ms as i64,
                     config.public_relay_limits,
@@ -428,7 +455,7 @@ pub async fn accept_tunnel(
                         interval.reset_at(tokio::time::Instant::now() + period);
                         log("tunnel heartbeat re-armed after backpressure");
                     } else if pong_watchdog_should_kill(
-                        now_ms(),
+                        monotonic_ms(clock),
                         last_pong.load(Ordering::SeqCst),
                         config.tunnel_pong_timeout_ms as i64,
                         false,
@@ -501,7 +528,7 @@ pub async fn accept_tunnel(
         for (frame_type, id, payload) in frames {
             tunnel.touch();
             if frame_type == t::PONG {
-                last_pong.store(now_ms(), Ordering::SeqCst);
+                last_pong.store(monotonic_ms(clock), Ordering::SeqCst);
                 continue;
             }
             if frame_type == t::PING {
@@ -686,11 +713,10 @@ pub async fn accept_tunnel(
                         // 同一台机器的重连：新连接直接赢，把旧的收掉。
                         //
                         // **顺序要紧**：表里已经换成新连接了，这里只处理旧连接自己的收尾
-                        // （标记关闭 + 让它的在途请求快速失败），绝不再动表——旧连接那边的
+                        // （打断它的读循环 + 让在途请求快速失败），绝不再动表——旧连接那边的
                         // 清理分支晚一步跑起来时会用 `clear_if_current` 自查，指针不是它就不动。
                         log(format!("replacing existing tunnel for instance={instance_id}"));
-                        previous.mark_closed();
-                        crate::proxy::fail_all_pending(&previous, "replaced");
+                        retire_replaced_tunnel(&previous);
                     }
                 }
                 tunnel.send_json(t::REGISTERED, 0, &registered_ack(crate::config().mirror_cache, tunnel_auth));
@@ -717,7 +743,7 @@ pub async fn accept_tunnel(
                 crate::proxy::reject_rate_limited_frame(&tunnel, frame_type, id as u64);
                 continue;
             }
-            last_business_ms.store(now_ms(), Ordering::SeqCst);
+            last_business_ms.store(monotonic_ms(clock), Ordering::SeqCst);
             crate::proxy::handle_tunnel_frame(&tunnel, &instance_label, frame_type, id as u64, &payload);
         }
     };
@@ -786,12 +812,12 @@ async fn accept_phone_ws_with_config(
         return Ok(());
     }
 
-    let Some(ws) = upgrade(reader, &head).await else {
-        tunnel.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-        return Ok(());
-    };
-
     // 告诉宿主：为这个 id 开一条上游 WS。
+    //
+    // **必须排在 101 之前**：`upgrade()` 一写回 101，这条连接就没有退路了——这一帧被
+    // 背压（积压撞上 16MB 硬顶）或按设备限流拒掉时只能 drop socket，手机看到的是裸
+    // 1006「刚连上就断网」，分不出是中转拥塞、额度用完还是真的断网。放在升级前，
+    // 同样的失败可以是 503 + retry-after（与 HTTP 请求那边可分类的 502/503 对齐）。
     let headers: Vec<(String, String)> = crate::headers::pick_forward_headers(
         head.headers
             .iter()
@@ -803,11 +829,22 @@ async fn accept_phone_ws_with_config(
     })
     .to_string();
     if !tunnel.send_json(t::WS_UPGRADE, id, &payload) {
-        drop(ws);
-        drop(phone_rx);
+        let mut reader = reader;
         tunnel.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        crate::http::respond_with(
+            &mut reader, 503, "text/plain; charset=utf-8", b"tunnel unavailable",
+            &[("retry-after".to_string(), "25".to_string())],
+        ).await?;
         return Ok(());
     }
+
+    let Some(ws) = upgrade(reader, &head).await else {
+        // 宿主已经在为这个 id 拨上游了：这条手机连接没握上手，得让它把那条上游收掉，
+        // 否则它一直挂到隧道下一次整体收尾。
+        crate::proxy::close_phone_ws(&tunnel, id, 1011, "phone ws upgrade failed");
+        tunnel.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        return Ok(());
+    };
 
     bridge_phone_ws(ws, tunnel, id, phone_rx, phone_bytes, config).await;
     Ok(())
@@ -980,13 +1017,6 @@ pub(crate) fn send_phone_frame(tunnel: &Arc<Tunnel>, id: u64, message: &Message)
         Message::Binary(bytes) => tunnel.send_frame(t::WS_BINARY, id, Payload::Bytes(bytes.to_vec())),
         _ => false,
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// 把宿主推回来的 wsClose 载荷变成一个关闭帧。
@@ -1234,6 +1264,66 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
         assert!(response.contains("retry-after: 25\r\n"), "{response}");
         assert!(!response.contains("101 Switching"), "不能发残缺升级头");
+    }
+
+    /// 重连接管旧隧道：kill 要真的叫醒旧连接的读循环，并把在途请求按「上游没了」结束。
+    ///
+    /// 只 `mark_closed` 时这一条必红——读循环还阻塞在 `source.next()` 上，没人看标志位。
+    #[tokio::test]
+    async fn replaced_tunnel_is_woken_not_just_marked_closed() {
+        let (out, _frames) = mpsc::channel(8);
+        let tunnel = Tunnel::new(out);
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<String>();
+        tunnel.install_kill_switch(kill_tx);
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<crate::tunnel::HttpHead>();
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<crate::proxy::ResponseChunk>(8);
+        tunnel.pending.lock().unwrap().insert(7, Pending::Http(crate::tunnel::HttpPending {
+            sse: false, device: None, head_tx: Some(head_tx), header_deadline: None, idle_deadline: None,
+            chunk_tx: Some(chunk_tx), queued_bytes: Arc::new(AtomicUsize::new(0)), paused_at: None,
+        }));
+        retire_replaced_tunnel(&tunnel);
+        assert!(tunnel.is_closed());
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), kill_rx).await,
+                Ok(Ok(reason)) if reason.contains("replaced")
+            ),
+            "旧连接的读循环要当场被叫醒"
+        );
+        let head = head_rx.await.expect("等头的请求要收到合成的 502 头");
+        assert_eq!(head.status, 502, "隧道没了不是超时，别让上层报 504");
+        assert!(matches!(
+            chunk_rx.try_recv(),
+            Ok(crate::proxy::ResponseChunk::Error(message)) if message.contains("replaced")
+        ));
+    }
+
+    /// wsUpgrade 送不出去时要**在升级之前**回 503：101 一旦写出去，这一帧再失败就只能
+    /// drop socket，手机拿到裸 1006，分不出是中转拥塞、额度用完还是断网。
+    #[tokio::test]
+    async fn ws_upgrade_frame_failure_answers_503_before_switching_protocols() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (out, _frames) = mpsc::channel(8);
+        let tunnel = Tunnel::new(out);
+        // 积压触顶：非控制帧（WS_UPGRADE 正是）一律发不出去。
+        tunnel.backlog.store(crate::tunnel::MAX_TUNNEL_BUFFERED_BYTES + 1, Ordering::SeqCst);
+        let slot = Arc::new(TunnelSlot::new());
+        slot.register("ws-busy", tunnel.clone());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            crate::http::serve_connection(stream, slot).await.unwrap();
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET /api/mobile/v1/ws HTTP/1.1\r\nhost: relay\r\nx-dsh-instance: ws-busy\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: key\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut response)).await.unwrap().unwrap();
+        server.await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert!(response.contains("retry-after: 25\r\n"), "{response}");
+        assert!(!response.contains("101 Switching"), "wsUpgrade 没发出去就不许先升级");
+        assert!(tunnel.pending.lock().unwrap().is_empty(), "被拒的这条不能把名额留着");
     }
 
     #[test]

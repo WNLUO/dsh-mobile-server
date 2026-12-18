@@ -1,3 +1,5 @@
+// 2026-12-18：TTL 改按「最近访问」算：读成功、宿主重推（含 creds-only）都刷新；
+// 过期读与鉴权失败分开记账，不再统一记成 blob auth failed。
 //! 管理加密历史 blob 的落盘、容量与设备凭据访问。
 //!
 //! 电脑侧用一把实例历史密钥（HK）把会话正文/文件封成密文 blob，经隧道推到这里；
@@ -14,9 +16,14 @@
 //! 留下的也只是孤儿 `.tmp`（下次启动清掉）或「有正文没 meta」的孤儿 `.blob`。
 //!
 //! 预算是三道闸：单 blob、每实例总量、全局总量；优先淘汰写入实例自己的旧条目。
-//! TTL 由两条判据兜：读时直接按 `updated_at` 判过期（不依赖清理跑过），盘上垃圾则由
-//! 节流的清理定期收掉。与 `mirror` 的取舍一致——进程重启丢索引可以接受，下一次
-//! 宿主推 blob 会补回来。
+//! TTL 是**最近一次访问**之后的空闲时长，不是落地时刻：读成功会把它推到现在，宿主重推
+//! （包括只换凭据那一轮）也会。判据有两道——读时直接按 `updated_at` 判过期（不依赖清理
+//! 跑过），盘上垃圾则由节流的清理定期收掉。
+//!
+//! 为什么不能按落地时刻算：宿主按内容指纹增量推，静置会话的指纹不变就不会重推，于是
+//! 「下一次宿主推 blob 会补回来」对这类会话并不成立；只按写入时间判 TTL 会让一台连续运行
+//! 超过 `BLOB_TTL_SECONDS` 的宿主把那段时间没动过的会话离线历史整段丢掉。按访问时间算之后，
+//! 只要这段时间里手机读过一次（或宿主重推过一轮凭据），条目就继续留着。
 
 pub mod upload;
 
@@ -32,6 +39,20 @@ use sha2::{Digest, Sha256};
 pub const SCOPE_MESSAGES: &str = "messages";
 pub const SCOPE_FILE: &str = "file";
 const KNOWN_SCOPES: [&str; 2] = [SCOPE_MESSAGES, SCOPE_FILE];
+
+/// 读不到一条 blob 的三种原因。
+///
+/// 对手机一律回同一个 404（不给扫描器区分），但日志要分开：`Expired` 说的是「这条静置
+/// 太久被 TTL 收了」，不是凭据不对——混在一起记成 `blob auth failed` 会把排查方向带偏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Miss {
+    /// 索引里没有这条。
+    Absent,
+    /// 有这条，但距最近一次访问已经超过 TTL。
+    Expired,
+    /// 有这条也没过期，但出示的凭据对不上（或凭据自己过期了）。
+    Unauthorized,
+}
 
 /// 一条 blob 最多带多少条设备凭据摘要。
 ///
@@ -64,7 +85,7 @@ impl Cred {
 #[derive(Debug, Clone)]
 struct Meta {
     bytes: usize,
-    /// 落地时刻（毫秒），预算淘汰与 TTL 都按它。
+    /// 最近一次写入或命中的时刻（毫秒）：预算淘汰按它排新旧，TTL 按它算空闲时长。
     updated_at: u64,
     /// 插入序号，`updated_at` 撞同一毫秒时用来稳定淘汰顺序。
     seq: u64,
@@ -248,6 +269,9 @@ impl BlobStore {
 
     /// 只换 creds，不动正文。`blobPut` 带空 `cipher` 时走这条。
     ///
+    /// 这一轮也算宿主重推：设备集合变化时宿主用它补凭据，条目还是活的，`updated_at`
+    /// 一起推到现在（否则「重配了手机」也续不上 TTL）。
+    ///
     /// 目标不存在就返回 `false`：凭空造一条没有正文的 blob 没有意义，也读不出来。
     fn update_creds(&self, instance: &str, scope: &str, key: &str, creds: Vec<Cred>) -> bool {
         let blob_key = (instance.to_string(), scope.to_string(), key.to_string());
@@ -259,6 +283,7 @@ impl BlobStore {
         }) else {
             return false;
         };
+        let updated_at = now_ms().max(updated_at);
         // 小文件（几百字节）先写，落好了再更新内存索引：写失败时索引还是旧 creds。
         if self
             .write_meta(instance, scope, key, bytes, updated_at, &creds)
@@ -270,6 +295,7 @@ impl BlobStore {
         match index.get_mut(&blob_key) {
             Some(meta) => {
                 meta.creds = creds;
+                meta.updated_at = updated_at;
                 true
             }
             // 两次持锁之间被删掉了（blobDelete 刚好在跑）：把刚写下的那份 meta 收回去，
@@ -302,35 +328,40 @@ impl BlobStore {
         key: &str,
         presented_cred: &[u8],
     ) -> Option<Vec<u8>> {
-        self.get_meta(instance, scope, key, presented_cred)
+        self.fetch(instance, scope, key, presented_cred)
+            .ok()
             .map(|(cipher, _)| cipher)
     }
 
-    /// 取密文正文 + `updatedAt`（http 应答要带这个字段）。
-    pub fn get_meta(
+    /// 取密文正文 + `updatedAt`（http 应答要带这个字段），读不到时带原因。
+    ///
+    /// **命中即续期**：`updated_at` 推到现在并落盘，于是 TTL 是「最近一次访问之后的空闲
+    /// 时长」而不是「落地后多久」。宿主按内容指纹增量推，静置会话的指纹不变就不会重推，
+    /// 只按落地时刻判 TTL 会让一台连续运行超过 `BLOB_TTL_SECONDS` 的宿主把那段时间没人动过
+    /// 的会话离线历史整段丢掉；按访问时间算，只要这段时间里手机读过一次就继续留着。
+    pub fn fetch(
         &self,
         instance: &str,
         scope: &str,
         key: &str,
         presented_cred: &[u8],
-    ) -> Option<(Vec<u8>, u64)> {
+    ) -> Result<(Vec<u8>, u64), Miss> {
         let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if presented_cred.is_empty() {
-            return None;
+            return Err(Miss::Unauthorized);
         }
         self.maybe_sweep_expired();
         let digest = sha256_bytes(presented_cred);
         let now = now_ms();
-        let updated_at = {
+        let blob_key = (instance.to_string(), scope.to_string(), key.to_string());
+        let (updated_at, creds) = {
             let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            let meta = index.get(&(
-                instance.to_string(),
-                scope.to_string(),
-                key.to_string(),
-            ))?;
+            let Some(meta) = index.get(&blob_key) else {
+                return Err(Miss::Absent);
+            };
             // 读时判 TTL：清理是节流的，过期条目可能还在索引里，但绝不能再给出去。
             if self.ttl_ms > 0 && now.saturating_sub(meta.updated_at) >= self.ttl_ms {
-                return None;
+                return Err(Miss::Expired);
             }
             let now_i64 = now as i64;
             if !meta
@@ -338,12 +369,59 @@ impl BlobStore {
                 .iter()
                 .any(|cred| cred.hash == digest && cred.valid_at(now_i64))
             {
-                return None;
+                return Err(Miss::Unauthorized);
             }
-            meta.updated_at
+            (meta.updated_at, meta.creds.clone())
         };
-        let cipher = std::fs::read(self.blob_path(instance, scope, key)).ok()?;
-        Some((cipher, updated_at))
+        let cipher = std::fs::read(self.blob_path(instance, scope, key)).map_err(|_| Miss::Absent)?;
+        // 续期只影响「重启之后还算不算过期」：meta 写不进去也照旧把正文给出去，
+        // 内存索引不跟着抬，下次启动仍按盘上那份旧的判——不会凭空延长 TTL。
+        if now > updated_at
+            && self
+                .write_meta(instance, scope, key, cipher.len(), now, &creds)
+                .is_ok()
+        {
+            if let Some(meta) = self
+                .index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&blob_key)
+            {
+                meta.updated_at = now;
+            }
+            return Ok((cipher, now));
+        }
+        Ok((cipher, updated_at))
+    }
+
+    /// 按一串候选凭据依次试（手机可能同时带着轮换前后的两份）。
+    ///
+    /// 任意一条命中就返回；全不中时给出最该说出口的原因：过期 > 凭据不对 > 没有这条。
+    /// TTL 判在凭据之前，所以过期条目对每条凭据都回 `Expired`。
+    pub fn fetch_with_any(
+        &self,
+        instance: &str,
+        scope: &str,
+        key: &str,
+        presented: &[String],
+    ) -> Result<(Vec<u8>, u64), Miss> {
+        if presented.is_empty() {
+            return Err(Miss::Unauthorized);
+        }
+        let mut reason = Miss::Absent;
+        for credential in presented {
+            match self.fetch(instance, scope, key, credential.as_bytes()) {
+                Ok(hit) => return Ok(hit),
+                Err(Miss::Unauthorized) => {
+                    if reason == Miss::Absent {
+                        reason = Miss::Unauthorized;
+                    }
+                }
+                Err(Miss::Expired) => reason = Miss::Expired,
+                Err(Miss::Absent) => {}
+            }
+        }
+        Err(reason)
     }
 
     /// 当前索引里的 (条目数, 总字节数, 累计淘汰数)。`/status` 与测试用。
@@ -597,6 +675,13 @@ impl BlobStore {
         }
         self.evicted
             .fetch_add(expired.len() as u64, Ordering::Relaxed);
+        // 一行汇总：盘上少了这么多条，是 TTL 收的，不是凭据被吊销或写坏了。
+        // 逐条记会是一次清理几百行，而它们说的是同一件事。
+        crate::tunnel::log(format!(
+            "blob ttl sweep: {} 条超过 {}s 未访问，已删除",
+            expired.len(),
+            self.ttl_ms / 1000
+        ));
         for key in &expired {
             self.remove_files(key);
         }
@@ -764,7 +849,7 @@ mod tests {
             "正确凭据要能取回原样密文"
         );
         let (bytes, updated_at) = store
-            .get_meta("inst-1", "messages", "sess-1", b"device-a")
+            .fetch("inst-1", "messages", "sess-1", b"device-a")
             .expect("命中要带 updatedAt");
         assert_eq!(bytes, cipher);
         assert!(updated_at > 0);
@@ -944,6 +1029,93 @@ mod tests {
         // 清理是节流的，所以直接触发一次看盘上那条有没有被收掉。
         store.sweep_expired(now_ms());
         assert_eq!(store.stats().0, 0, "过期条目要被清掉");
+    }
+
+    /// 把一条条目的落地时刻拨回去（不靠 sleep，免得机器忙的时候抖成假失败）。
+    fn age_blob(store: &BlobStore, ago_ms: u64) {
+        let mut index = store.index.lock().unwrap();
+        index
+            .get_mut(&("inst-1".to_string(), "messages".to_string(), "sess-1".to_string()))
+            .expect("条目要在")
+            .updated_at = now_ms().saturating_sub(ago_ms);
+    }
+
+    fn meta_updated_at(store: &BlobStore) -> u64 {
+        let raw = std::fs::read(store.meta_path("inst-1", "messages", "sess-1")).expect("meta 要在");
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        value.get("updatedAt").and_then(|v| v.as_u64()).expect("meta 要带 updatedAt")
+    }
+
+    /// TTL 按**最近访问**算：读一次就把空闲计时拨回去，内存与盘上的 meta 一起走。
+    ///
+    /// 宿主按内容指纹增量推，静置会话的指纹不变就不会重推；只按落地时刻算 TTL 时，
+    /// 一台连续运行超过 TTL 的宿主会把这段时间没人动过的会话离线历史整段丢掉。
+    #[test]
+    fn a_successful_read_extends_the_ttl_clock() {
+        let store = BlobStore::build(temp_root(), 1024, 4096, 8192, 3_600_000).unwrap();
+        assert!(store.put("inst-1", "messages", "sess-1", b"payload", vec![cred(b"device-a")]));
+        age_blob(&store, 3_000_000);
+        assert_eq!(
+            store.get("inst-1", "messages", "sess-1", b"device-a").unwrap(),
+            b"payload",
+            "还在 TTL 里，读得到"
+        );
+        let refreshed = store
+            .index
+            .lock()
+            .unwrap()
+            .get(&("inst-1".to_string(), "messages".to_string(), "sess-1".to_string()))
+            .unwrap()
+            .updated_at;
+        assert!(now_ms().saturating_sub(refreshed) < 1_000, "命中要把计时推到现在");
+        assert!(
+            now_ms().saturating_sub(meta_updated_at(&store)) < 1_000,
+            "续期要落盘，否则重启后又按旧时刻判过期"
+        );
+    }
+
+    /// creds-only 那一轮也算宿主重推：重配手机同样要把 TTL 推到现在。
+    #[test]
+    fn a_creds_only_push_extends_the_ttl_clock() {
+        let store = BlobStore::build(temp_root(), 1024, 4096, 8192, 3_600_000).unwrap();
+        assert!(store.put("inst-1", "messages", "sess-1", b"payload", vec![cred(b"device-a")]));
+        age_blob(&store, 3_000_000);
+        assert!(store.put(
+            "inst-1",
+            "messages",
+            "sess-1",
+            b"",
+            vec![cred(b"device-a"), cred(b"device-b")]
+        ));
+        assert!(
+            now_ms().saturating_sub(meta_updated_at(&store)) < 1_000,
+            "重推过 creds 的条目要按这一刻续期"
+        );
+    }
+
+    /// 读不到时要说清是哪一种：过期、凭据不对、没有这条。http 层按它分开记账。
+    #[test]
+    fn misses_report_why() {
+        let store = BlobStore::build(temp_root(), 1024, 4096, 8192, 3_600_000).unwrap();
+        assert!(store.put("inst-1", "messages", "sess-1", b"payload", vec![cred(b"device")]));
+        assert_eq!(
+            store.fetch_with_any("inst-1", "messages", "missing", &["device".into()]),
+            Err(Miss::Absent)
+        );
+        assert_eq!(
+            store.fetch_with_any("inst-1", "messages", "sess-1", &[]),
+            Err(Miss::Unauthorized),
+            "没带凭据不算没这条"
+        );
+        assert_eq!(
+            store.fetch_with_any("inst-1", "messages", "sess-1", &["other".into()]),
+            Err(Miss::Unauthorized)
+        );
+        age_blob(&store, 3_600_000);
+        assert_eq!(
+            store.fetch_with_any("inst-1", "messages", "sess-1", &["device".into()]),
+            Err(Miss::Expired)
+        );
     }
 
     /// 启动重建：孤儿 `.blob`（没有 meta）与残留 `.tmp` 一律清掉，能读的照旧重建。

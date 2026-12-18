@@ -1,3 +1,4 @@
+// 2026-12-18：注册帧白名单放行设备凭据头；宿主隧道不在时用试点回退码关链，让客户端回落 WSS。
 // 2026-12-12：QUIC 试点服务端切片：旁挂裸 QUIC 双向流，默认关，WSS/TCP 一字不改。
 // 2026-12-12：注册时按实例号找宿主隧道并记下 path/最小头部，数据流桥到宿主 WS。
 //! QUIC 试点：同一 UDP 端口旁挂的裸 QUIC 双向流。
@@ -9,8 +10,13 @@
 //! 没有新帧类型，帧表三处对齐的事不牵扯到这里。
 //!
 //! 边界：ALPN 专用值、不开 0-RTT、不做 WebTransport、不做连接迁移。握手 3 秒没完成
-//! 就用应用错误码关连接，让客户端回落 WSS——服务端不改 WSS 行为，回落发生在客户端。
-//! 不开 `QUIC_PILOT` 时一行 socket 都不绑；绑 UDP 失败只由调用方打告警。
+//! 就用应用错误码关连接；注册成功之后宿主隧道没了（数据面已无路可走）同样按这个码关链，
+//! 两种都让客户端回落 WSS——服务端不改 WSS 行为，回落发生在客户端。不开 `QUIC_PILOT`
+//! 时一行 socket 都不绑；绑 UDP 失败只由调用方打告警。
+//!
+//! 注册帧里可以带一组最小头（白名单见 `FORWARD_HEADER_NAMES`），它们会原样进给宿主的
+//! `WS_UPGRADE`。**设备凭据必须由客户端带上这一份**：这条数据流回到宿主自己的预览路由时
+//! 还要再判一次鉴权，中转没有、也不该有那枚凭据。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -44,7 +50,17 @@ const MAX_INSTANCE_ID_BYTES: usize = 128;
 /// 注册帧里 `path` 的长度上限；客户端必须带 path，缺省退回根路径。
 const MAX_PATH_BYTES: usize = 2048;
 /// WS_UPGRADE 只带这几个头：其余名字（含 hop-by-hop 与 host）一概不传给宿主。
-const FORWARD_HEADER_NAMES: &[&str] = &["accept", "content-type", "x-dsh-device", "x-dsh-instance"];
+///
+/// 设备凭据必须在列：这条数据流回到宿主自己的 `/api/mobile/v1/preview` 路由时要再过一遍
+/// `authorized()`，缺了 `x-dsh-device-credential` 就是 401，普通预览全部接不通。
+const FORWARD_HEADER_NAMES: &[&str] = &[
+    "accept",
+    "content-type",
+    "x-dsh-device",
+    "x-dsh-instance",
+    "x-dsh-device-credential",
+    "authorization",
+];
 const MAX_FORWARD_HEADERS: usize = 8;
 const MAX_HEADER_VALUE_BYTES: usize = 512;
 /// 上行半关之后等宿主下行的最长时间；与手机 WS 写端 25s 期限同一量级。
@@ -317,6 +333,12 @@ async fn serve_connection(
                 registration.instance_id
             ));
             metrics.note("stream error");
+            // 宿主隧道没了，这条试点连接上再开多少条流都一样：用回退码明确关掉，
+            // 客户端据此走 WSS/TCP，而不是挂在一条已经无路可走的 QUIC 上等空闲超时。
+            connection.close(
+                VarInt::from_u32(FALLBACK_ERROR),
+                b"host tunnel gone, fallback to wss",
+            );
             break;
         };
         let id = tunnel.alloc_id();
@@ -702,7 +724,7 @@ mod tests {
 
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         let register = register_frame(
-            r#"{"instanceId":"quic-pilot-bridge-test","secret":"","path":"/api/preview","headers":{"X-Dsh-Device":"unit","Connection":"drop","Host":"drop"}}"#,
+            r#"{"instanceId":"quic-pilot-bridge-test","secret":"","path":"/api/preview","headers":{"X-Dsh-Device":"unit","X-Dsh-Device-Credential":"cred-1","Connection":"drop","Host":"drop"}}"#,
         );
         send.write_all(&register).await.unwrap();
         send.finish().unwrap();
@@ -725,6 +747,10 @@ mod tests {
         assert!(id > 0, "WS id 从 1 开始分配");
         assert_eq!(upgrade["path"], "/api/preview");
         assert_eq!(upgrade["headers"]["x-dsh-device"], "unit");
+        assert_eq!(
+            upgrade["headers"]["x-dsh-device-credential"], "cred-1",
+            "宿主自己的预览路由还要再判一次鉴权，凭据必须跟着注册帧过去"
+        );
         assert!(upgrade["headers"].get("connection").is_none(), "hop-by-hop 头不能带给宿主");
         assert!(upgrade["headers"].get("host").is_none(), "host 头不能带给宿主");
         assert_eq!(binary.expect("宿主应收到 WS_BINARY"), payload.to_vec());
@@ -771,6 +797,48 @@ mod tests {
         assert_eq!(fallbacks, 1);
         assert_eq!(streams, 0);
         assert_eq!(errors, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 注册之后宿主隧道没了：数据面已无路可走，用同一个回退码关链，
+    /// 客户端据此走 WSS，而不是挂在一条 QUIC 上等空闲超时。
+    #[tokio::test]
+    async fn data_stream_without_host_tunnel_closes_with_fallback_code() {
+        let (dir, cert, handle) = start_pilot_with_cert();
+        const INSTANCE: &str = "quic-pilot-host-gone";
+        let (host_tx, _host_rx) = mpsc::channel::<Message>(8);
+        let tunnel = Tunnel::new(host_tx);
+        crate::slot().register(INSTANCE, tunnel.clone());
+
+        let client = client_endpoint(cert);
+        let connection = client
+            .connect(handle.addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&register_frame(&format!(
+            r#"{{"instanceId":"{INSTANCE}","secret":"","path":"/api/preview"}}"#
+        )))
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        let ack = registered_payload(&recv.read_to_end(MAX_HANDSHAKE_BYTES).await.unwrap());
+        assert_eq!(ack["ok"], true);
+
+        // 宿主走掉：表里那条被摘掉，数据面已经没有可去的隧道。
+        crate::slot().clear_if_current(&tunnel);
+        let (mut data_send, _data_recv) = connection.open_bi().await.unwrap();
+        // 对端要收到字节才会把这条流交给 accept loop（QUIC 流是随第一个数据帧出现的）。
+        data_send.write_all(b"preview bytes").await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("宿主隧道没了要主动关链，别让客户端自己等超时");
+        let quinn::ConnectionError::ApplicationClosed(close) = closed else {
+            panic!("应带应用回退码，实际是 {closed}");
+        };
+        assert_eq!(close.error_code, VarInt::from_u32(FALLBACK_ERROR));
+        assert!(handle.metrics.snapshot().3 >= 1, "要记一次数据面错误");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

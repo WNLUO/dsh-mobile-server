@@ -1,3 +1,4 @@
+// 2026-12-18：宿主在响应头之前报错时合成 502 头再送错误终局，原话与状态码一起交回手机。
 // 2026-12-13：公用中转按设备限流拒帧，沿用现有背压的「只败这一条、不关隧道」收尾。
 // 2026-12-08：SSE 每设备配额改按请求出示的凭据摘要算，自报的设备标识只进日志。
 // 默认列表的上游 5xx 使用已授权镜像兜底，取消原响应并在应答结束后释放名额。
@@ -909,8 +910,33 @@ pub fn handle_tunnel_frame(tunnel: &Arc<Tunnel>, instance_id: &str, frame_type: 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let sender = take_response_sender(tunnel, id);
-            if let Some(sender) = sender {
+            // 宿主在**响应头之前**就报错（本机上游 ECONNREFUSED、连接被重置、httpRequest
+            // 帧非法）：先按 `fail_all_pending` 的形状合成一个 502 头，再送错误终局。
+            // 只 drop `head_tx` 会被等头那端当成「宿主没回」，最后回固定文案的 504
+            // upstream response timeout —— 手机把原因读成「中转等电脑超时」，宿主这句原话
+            // （App 里 ECONNREFUSED / connection reset 都有译文）连同状态码一起丢掉。
+            let (head_tx, chunk_tx) = {
+                let mut pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
+                match pending.get_mut(&id) {
+                    Some(Pending::Http(entry)) => {
+                        entry.paused_at = None;
+                        entry.idle_deadline = None;
+                        (entry.head_tx.take(), entry.chunk_tx.take())
+                    }
+                    _ => (None, None),
+                }
+            };
+            if let Some(sender) = head_tx {
+                log(format!("upstream error before response head id={id}: {message}"));
+                let _ = sender.send(HttpHead {
+                    status: 502,
+                    headers: vec![(
+                        "content-type".to_string(),
+                        "text/plain; charset=utf-8".to_string(),
+                    )],
+                });
+            }
+            if let Some(sender) = chunk_tx {
                 send_terminal(sender, ResponseChunk::Error(message));
             }
         }
@@ -1066,6 +1092,37 @@ mod tests {
             chunk_tx: Some(chunk_tx), queued_bytes: bytes.clone(), paused_at: None,
         }));
         (chunk_rx, bytes)
+    }
+
+    /// 宿主在响应头之前报错（本机上游 ECONNREFUSED、连接被重置）：手机要拿到 502 + 宿主
+    /// 原话，不是固定文案的 504。只 drop `head_tx` 会被等头那端当成「宿主没回」。
+    #[tokio::test]
+    async fn host_error_before_head_answers_502_with_the_original_message() {
+        let (out, _frames) = mpsc::channel(8);
+        let tunnel = Tunnel::new(out);
+        let (head_tx, head_rx) = oneshot::channel::<HttpHead>();
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<ResponseChunk>(8);
+        tunnel.pending.lock().unwrap().insert(3, Pending::Http(HttpPending {
+            sse: false, device: None, head_tx: Some(head_tx), header_deadline: None, idle_deadline: None,
+            chunk_tx: Some(chunk_tx), queued_bytes: Arc::new(AtomicUsize::new(0)), paused_at: None,
+        }));
+        handle_tunnel_frame(
+            &tunnel,
+            "",
+            t::HTTP_ERROR,
+            3,
+            br#"{"message":"connect ECONNREFUSED 127.0.0.1:4200"}"#,
+        );
+        let head = head_rx.await.expect("头还没发就得先合成一个，不能只剩超时这一条路");
+        assert_eq!(head.status, 502);
+        assert!(head
+            .headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value.starts_with("text/plain")));
+        assert!(matches!(
+            chunk_rx.recv().await,
+            Some(ResponseChunk::Error(message)) if message.contains("ECONNREFUSED")
+        ));
     }
 
     fn remember_proxy_mirror(instance: &str) {

@@ -1,3 +1,5 @@
+// 2026-12-18：blob 拉取的 404 按原因分开记账（TTL 过期 vs 凭据不对），
+// 并跟着 blobstore 的「命中即续期」走新读取口。
 // 2026-12-08：OTA 发布分派把来源 peer 交给发布处理，用于发布审计记录来源 IP。
 // 2026-12-08：凭据原文提取改为 crate 可见，供 SSE 每设备配额按同一口径算摘要。
 // OTA只对通过鉴权的publish读包体，无效子路径立即结束请求。
@@ -519,8 +521,8 @@ fn base64_url_encode(bytes: &[u8]) -> String {
 ///
 /// 鉴权与镜像兜底同一套：必须带 `x-dsh-instance`，设备凭据（`X-Dsh-Device-Credential`
 /// 或 `Authorization` 的 Bearer 原文，**只有这两个头**，不读 cookie）算 sha256 后交
-/// `BlobStore::get_meta` 去比对存下的摘要。对不上、没命中，一律回与「路径不存在」
-/// 一样的 404——不新增错误面。`BLOB_STORE` 关时返回 `Ok(false)`，
+/// `BlobStore::fetch_with_any` 去比对存下的摘要，命中即续上 TTL。对不上、过期、没命中，
+/// 一律回与「路径不存在」一样的 404——不新增错误面。`BLOB_STORE` 关时返回 `Ok(false)`，
 /// 让调用方按未认领路径照旧转发/404。
 async fn handle_blob_get(
     reader: &mut BufReader<TcpStream>,
@@ -566,20 +568,31 @@ async fn handle_blob_get(
     let lookup_key = key.clone();
     let lookup_credentials = credentials.clone();
     let hit = tokio::task::spawn_blocking(move || {
-        lookup_credentials.iter().find_map(|credential| store.get_meta(&lookup_instance, &lookup_scope, &lookup_key, credential.as_bytes()))
+        store.fetch_with_any(&lookup_instance, &lookup_scope, &lookup_key, &lookup_credentials)
     }).await.map_err(|e| std::io::Error::other(format!("blob read task failed: {e}")))?;
-    let Some((cipher, updated_at)) = hit else {
-        // 鉴权失败与「没这条」回同一个 404（不给扫描器区分），但**日志里要留一行**：
-        // 现场最常见的问题是设备凭据没跟上这一轮 creds，只看 404 分不出来。没带凭据
-        // 的请求不记——那不是鉴权失败，是还没配对。
-        if !credentials.is_empty() {
-            log(format!(
-                "blob auth failed instance={instance_id} scope={scope} credentials={}",
-                credentials.len()
-            ));
+    let (cipher, updated_at) = match hit {
+        Ok(hit) => hit,
+        Err(miss) => {
+            // 三种原因对手机是同一个 404（不给扫描器区分），但**日志里要分开**：
+            // 「静置太久被 TTL 收了」和「设备凭据没跟上这一轮 creds」下一步完全不同，
+            // 以前两种都记成 blob auth failed，照着那条日志只会找错方向。没带凭据的
+            // 请求不记——那不是鉴权失败，是还没配对。
+            if !credentials.is_empty() {
+                match miss {
+                    crate::blobstore::Miss::Expired => log(format!(
+                        "blob expired (ttl={}s) instance={instance_id} scope={scope} key={key}",
+                        crate::config().blob_ttl_seconds
+                    )),
+                    crate::blobstore::Miss::Unauthorized => log(format!(
+                        "blob auth failed instance={instance_id} scope={scope} credentials={}",
+                        credentials.len()
+                    )),
+                    crate::blobstore::Miss::Absent => {}
+                }
+            }
+            respond_text(reader, 404, NOT_FOUND).await?;
+            return Ok(true);
         }
-        respond_text(reader, 404, NOT_FOUND).await?;
-        return Ok(true);
     };
     let body = serde_json::json!({
         "ok": true,
