@@ -180,24 +180,33 @@ pub async fn proxy_request(
     // 已经备好的一次缓存读（只有「默认视图的列表读」才会带进来）：
     // 宿主在阈值内没回头，或明确回了 5xx 时，拿它答手机并取消上游。
     fallback: Option<crate::mirror::Fallback>,
-) -> std::io::Result<()> {
+) -> std::io::Result<(BufReader<TcpStream>, bool)> {
     proxy_request_with_config(reader, head, tunnel, fallback, crate::config()).await
 }
 
 async fn proxy_request_with_config(
     reader: BufReader<TcpStream>, head: RequestHead, tunnel: Arc<Tunnel>,
     fallback: Option<crate::mirror::Fallback>, config: Arc<Config>,
-) -> std::io::Result<()> {
+) -> std::io::Result<(BufReader<TcpStream>, bool)> {
     let is_sse = head
         .header("accept")
         .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
+    // 能不能在这条 TCP 连接上接着服务下一个请求：客户端没要求关、不是 SSE、
+    // 不是 HEAD。真正的复用还要等请求体读完、响应写出完整边界（见下面）。
+    // 请求体必须确实读完才能复用，所以没有声明长度的 DELETE / POST 一律不复用：
+    // 那种请求的体是按「读到连接结束」转发的，连接已经半关，再留就只剩脏字节。
+    let body_bounded = head.is_chunked()
+        || head.content_length().is_some()
+        || matches!(head.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+    let keep_alive_requested =
+        head.wants_keep_alive() && !is_sse && head.method != "HEAD" && body_bounded;
 
     let mut reader = reader;
     // 声明长度已超限时不占名额、不发上游请求，也不继续读取上传。
     if head.content_length().map(|length| length > config.max_body_bytes).unwrap_or(false) {
         respond_text(&mut reader, 413, "body too large").await?;
-        return Ok(());
+        return Ok((reader, false));
     }
     // 每设备 SSE 配额按**本机请求出示的凭据**算，不按 `X-Dsh-Device`：后者是 App 自报的
     // 路由标识、非秘密，换个值就能绕过配额。凭据由宿主签发，两台不同设备拿不到同一份；
@@ -272,11 +281,14 @@ async fn proxy_request_with_config(
             )],
         )
         .await?;
-        return Ok(());
+        return Ok((reader, false));
     }
 
     // 整个连接、队列与在写数据都释放后才归还容量。
-    let result = proxy_reserved_request(reader, head, tunnel.clone(), id, head_rx, chunk_rx, response_bytes, fallback, config).await;
+    let result = proxy_reserved_request(
+        reader, head, tunnel.clone(), id, head_rx, chunk_rx, response_bytes, fallback,
+        keep_alive_requested, config,
+    ).await;
     tunnel.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     result
 }
@@ -284,8 +296,8 @@ async fn proxy_request_with_config(
 async fn proxy_reserved_request(
     mut reader: BufReader<TcpStream>, head: RequestHead, tunnel: Arc<Tunnel>, id: u64,
     head_rx: oneshot::Receiver<HttpHead>, chunk_rx: mpsc::Receiver<ResponseChunk>, response_bytes: Arc<AtomicUsize>,
-    fallback: Option<crate::mirror::Fallback>, config: Arc<Config>,
-) -> std::io::Result<()> {
+    fallback: Option<crate::mirror::Fallback>, keep_alive_requested: bool, config: Arc<Config>,
+) -> std::io::Result<(BufReader<TcpStream>, bool)> {
     // 立即发请求头（不等 body 攒完）；body 随后以 httpBody 帧流式转发。
     // 路径按 `routed_path()` 取：中转前面有部署前缀时要先剥掉，否则宿主收到
     // `/relay/api/mobile/v1/...` 这种它不认识的路径，一律 404。
@@ -304,12 +316,12 @@ async fn proxy_reserved_request(
     if !tunnel.send_json(t::HTTP_REQUEST, id, &request_json) {
         take_response_sender(&tunnel, id);
         respond_text(&mut reader, 502, "tunnel unavailable").await?;
-        return Ok(());
+        return Ok((reader, false));
     }
 
     // body 错误由这条连接直接答复，不再等待已经取消的宿主回 httpHead。
     if !forward_body_or_respond(&mut reader, &head, &tunnel, id, &config).await? {
-        return Ok(());
+        return Ok((reader, false));
     }
 
     // 等宿主回 httpHead（带超时）。备了缓存的多等一个「弱网阈值」：到点还没回就先把手
@@ -342,7 +354,7 @@ async fn proxy_reserved_request(
                 tunnel.send_empty(t::HTTP_CANCEL, id);
             }
             respond_text(&mut reader, 504, "upstream response timeout").await?;
-            return Ok(());
+            return Ok((reader, false));
         }
         HeadOutcome::Mirror => {
             // 停止上游入队；手机应答完成前仍保留容量占位。
@@ -365,7 +377,7 @@ async fn proxy_reserved_request(
                 // 备着的这份此刻拿不出来（凭据对不上 / 已被淘汰）：老实报超时，别假装有数据。
                 None => respond_text(&mut reader, 504, "upstream response timeout").await?,
             }
-            return Ok(());
+            return Ok((reader, false));
         }
     };
 
@@ -385,35 +397,48 @@ async fn proxy_reserved_request(
                 body.as_bytes(),
                 &[("x-dsh-relay-mirror".to_string(), "stale".to_string())],
             ).await?;
-            return Ok(());
+            return Ok((reader, false));
         }
     }
 
     // 写响应头，然后把后续 chunk 流式写给手机。
-    let chunked = match write_response_head(&mut reader, &http_head).await {
-        Ok(chunked) => chunked,
+    let (chunked, declared_length) = match write_response_head(
+        &mut reader, &http_head, keep_alive_requested,
+    ).await {
+        Ok(written) => written,
         Err(error) => {
             if take_response_sender(&tunnel, id).is_some() { tunnel.send_empty(t::HTTP_CANCEL, id); }
             return Err(error);
         }
     };
 
-    write_response_body(reader.into_inner(), &tunnel, id, chunk_rx, response_bytes, chunked).await;
-    Ok(())
+    // 响应边界写完整了才敢复用：chunked 的 0 块与 content-length 都对上，客户端才能
+    // 从同一条连接上继续读下一个响应。
+    let completed = write_response_body(
+        reader.get_mut(), &tunnel, id, chunk_rx, response_bytes, chunked, declared_length,
+        keep_alive_requested,
+    ).await;
+    Ok((reader, keep_alive_requested && completed))
 }
 
 async fn write_response_body<W: tokio::io::AsyncWrite + Unpin>(
     stream: W, tunnel: &Arc<Tunnel>, id: u64, chunk_rx: mpsc::Receiver<ResponseChunk>,
-    response_bytes: Arc<AtomicUsize>, chunked: bool,
-) {
-    write_response_chunks(stream, tunnel, id, chunk_rx, response_bytes, chunked).await;
+    response_bytes: Arc<AtomicUsize>, chunked: bool, declared_length: Option<usize>, keep_alive: bool,
+) -> bool {
+    let completed =
+        write_response_chunks(
+            stream, tunnel, id, chunk_rx, response_bytes, chunked, declared_length, keep_alive,
+        ).await;
     tunnel.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    completed
 }
 
 async fn write_response_chunks<W: tokio::io::AsyncWrite + Unpin>(
     mut stream: W, tunnel: &Arc<Tunnel>, id: u64, mut chunk_rx: mpsc::Receiver<ResponseChunk>,
-    response_bytes: Arc<AtomicUsize>, chunked: bool,
-) {
+    response_bytes: Arc<AtomicUsize>, chunked: bool, declared_length: Option<usize>, keep_alive: bool,
+) -> bool {
+    let mut completed = false;
+    let mut body_written = 0usize;
     {
         let mut pending = tunnel.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Pending::Http(entry)) = pending.get_mut(&id) {
@@ -455,6 +480,7 @@ async fn write_response_chunks<W: tokio::io::AsyncWrite + Unpin>(
     while let Some(chunk) = chunk_rx.recv().await {
         match chunk {
             ResponseChunk::Data(bytes) => {
+                body_written += bytes.len();
                 let wire = if chunked { Some(encode_chunk(&bytes)) } else { None };
                 let wire = wire.as_deref().unwrap_or(&bytes);
                 // 一次写最多等 `SSE_WRITE_STALL_MS`：手机手里攥着 socket 却不再读的时候，
@@ -485,7 +511,10 @@ async fn write_response_chunks<W: tokio::io::AsyncWrite + Unpin>(
                 resume_response_if_drained(&tunnel, id);
             }
             ResponseChunk::End | ResponseChunk::Error(_) => {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(SSE_WRITE_STALL_MS), async {
+                // 非 chunked 响应写不下这条错误文本（会越过 content-length），这种收尾
+                // 一定不能复用连接，哪怕声明长度刚好对上。
+                let error_frame = matches!(&chunk, ResponseChunk::Error(_));
+                let written = tokio::time::timeout(std::time::Duration::from_millis(SSE_WRITE_STALL_MS), async {
                     if let ResponseChunk::Error(message) = chunk {
                         let body = format!("upstream error: {message}");
                         if chunked { stream.write_all(&encode_chunk(body.as_bytes())).await?; }
@@ -493,14 +522,31 @@ async fn write_response_chunks<W: tokio::io::AsyncWrite + Unpin>(
                     }
                     if chunked { stream.write_all(b"0\r\n\r\n").await?; }
                     stream.flush().await?;
-                    stream.shutdown().await
+                    // 复用时只 flush 不 shutdown：shutdown 会把整条连接收掉，
+                    // 下一条请求就无处可来。真关闭的分支由调用方决定。
+                    if !keep_alive {
+                        stream.shutdown().await?;
+                    }
+                    Ok::<(), std::io::Error>(())
                 }).await;
+                let finished = matches!(written, Ok(Ok(())));
+                // 声明了长度就必须一个字节不差：少了的话下一条响应会被客户端当成这条的续体。
+                let length_ok = if chunked {
+                    true
+                } else {
+                    !error_frame
+                        && declared_length
+                            .map(|expected| expected == body_written)
+                            .unwrap_or(true)
+                };
+                completed = finished && length_ok;
                 break;
             }
         }
     }
 
     _sentinel.abort();
+    completed
 }
 
 /// 解析控制帧的 JSON 载荷（失败返回空对象），对齐 JS 侧 `parseJson`。
@@ -738,13 +784,16 @@ async fn forward_chunked_body(
 async fn write_response_head(
     reader: &mut BufReader<TcpStream>,
     head: &HttpHead,
-) -> std::io::Result<bool> {
+    keep_alive: bool,
+) -> std::io::Result<(bool, Option<usize>)> {
     let cleaned = crate::headers::sanitize_resp_headers(head.headers.clone());
     let mut out = format!("HTTP/1.1 {} X\r\n", head.status);
     let mut has_length = false;
+    let mut declared_length: Option<usize> = None;
     for (name, value) in &cleaned {
         if name == "content-length" {
             has_length = true;
+            declared_length = value.trim().parse::<usize>().ok();
         }
         out.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -754,11 +803,15 @@ async fn write_response_head(
     if chunked {
         out.push_str("transfer-encoding: chunked\r\n");
     }
-    out.push_str("connection: close\r\n\r\n");
+    out.push_str(if keep_alive {
+        "connection: keep-alive\r\n\r\n"
+    } else {
+        "connection: close\r\n\r\n"
+    });
     let stream = reader.get_mut();
     stream.write_all(out.as_bytes()).await?;
     stream.flush().await?;
-    Ok(chunked)
+    Ok((chunked, declared_length))
 }
 
 /// 按 HTTP/1.1 chunked 格式写一段数据：长度(十六进制) CRLF 数据 CRLF。
@@ -1043,7 +1096,9 @@ mod tests {
             crate::http::serve_connection(stream, slot).await.unwrap();
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let raw = format!("{method} {target} HTTP/1.1\r\nhost: relay\r\nx-dsh-instance: {instance}\r\nx-dsh-device-credential: {credential}\r\ncontent-length: 0\r\n\r\n");
+        // 这条用例靠连接关闭来收尾（read_to_string 读到 EOF），显式要求关连接；
+        // 复用行为由下面的 keep-alive 用例单独覆盖。
+        let raw = format!("{method} {target} HTTP/1.1\r\nhost: relay\r\nconnection: close\r\nx-dsh-instance: {instance}\r\nx-dsh-device-credential: {credential}\r\ncontent-length: 0\r\n\r\n");
         client.write_all(raw.as_bytes()).await.unwrap();
         let message = tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv()).await.unwrap().unwrap();
         let mut request_id = None;
@@ -1097,6 +1152,95 @@ mod tests {
         }
         assert_eq!(tunnel.capacity_snapshot().0, 0, "应答完成必须归还 pending 名额");
         (response, cancels)
+    }
+
+    /// 读出恰好一个响应：头读到空行为止，正文按 content-length 读满。
+    async fn read_one_response(client: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            client.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        let length = text
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        client.read_exact(&mut body).await.unwrap();
+        (text, body)
+    }
+
+    #[tokio::test]
+    async fn keep_alive_serves_two_requests_on_one_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let instance = "proxy-keep-alive";
+        let (out, mut frames) = mpsc::channel(16);
+        let tunnel = Tunnel::new(out);
+        tunnel.bind_instance(instance);
+        let slot = Arc::new(TunnelSlot::new());
+        slot.register(instance, tunnel.clone());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            crate::http::serve_connection(stream, slot).await.unwrap();
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        for round in 0..2 {
+            let payload = format!("{{\"round\":{round}}}");
+            let raw = format!(
+                "GET /api/mobile/v1/sessions?round={round} HTTP/1.1\r\nhost: relay\r\nx-dsh-instance: {instance}\r\n\r\n"
+            );
+            client.write_all(raw.as_bytes()).await.unwrap();
+
+            // 心跳可能夹在中间，跳过它们只取转发请求。
+            let id = loop {
+                let message = tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv())
+                    .await
+                    .expect("复用连接上的第二个请求也必须转发")
+                    .unwrap();
+                let mut request_id = None;
+                dsh_relay_protocol::FrameDecoder::new(4096).push(&message.into_data(), |frame| {
+                    if frame.frame_type == t::HTTP_REQUEST {
+                        request_id = Some(u64::from(frame.id));
+                    }
+                });
+                if let Some(id) = request_id {
+                    break id;
+                }
+            };
+            let head = serde_json::json!({ "status": 200, "headers": {
+                "content-type": "application/json", "content-length": payload.len().to_string()
+            }});
+            handle_tunnel_frame(&tunnel, instance, t::HTTP_HEAD, id, head.to_string().as_bytes());
+            handle_tunnel_frame(&tunnel, instance, t::HTTP_CHUNK, id, payload.as_bytes());
+            handle_tunnel_frame(&tunnel, instance, t::HTTP_END, id, &[]);
+
+            let (head, body) = read_one_response(&mut client).await;
+            assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+            assert!(
+                head.to_ascii_lowercase().contains("connection: keep-alive"),
+                "响应头必须允许复用：{head}"
+            );
+            assert_eq!(body, payload.as_bytes());
+        }
+
+        // 客户端走后连接应当自然结束，不留悬挂任务。
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("客户端断开后服务端应退出")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1235,7 +1379,7 @@ mod tests {
             handle_tunnel_frame(&tunnel, "", t::HTTP_END, 1, &[]);
             let (mut phone, relay) = tokio::io::duplex(128);
             let writer_tunnel = tunnel.clone();
-            let writer = tokio::spawn(async move { write_response_body(relay, &writer_tunnel, 1, chunks, bytes, false).await; });
+            let writer = tokio::spawn(async move { write_response_body(relay, &writer_tunnel, 1, chunks, bytes, false, None, false).await; });
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             assert!(!writer.is_finished());
             assert_eq!(tunnel.capacity_snapshot().0, 1);
@@ -1260,7 +1404,7 @@ mod tests {
         handle_tunnel_frame(&tunnel, "", t::HTTP_CHUNK, 1, &vec![6; 512 * 1024]);
         let (phone, relay) = tokio::io::duplex(128);
         let writer_tunnel = tunnel.clone();
-        let writer = tokio::spawn(async move { write_response_body(relay, &writer_tunnel, 1, chunks, bytes, false).await; });
+        let writer = tokio::spawn(async move { write_response_body(relay, &writer_tunnel, 1, chunks, bytes, false, None, false).await; });
         drop(phone);
         tokio::time::timeout(std::time::Duration::from_secs(2), writer).await.unwrap().unwrap();
         assert_eq!(tunnel.capacity_snapshot().0, 0);

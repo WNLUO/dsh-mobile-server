@@ -88,6 +88,24 @@ impl RequestHead {
             .map(|value| value.to_ascii_lowercase().contains("chunked"))
             .unwrap_or(false)
     }
+
+    /// 这条请求允不允许响应后继续复用连接。
+    ///
+    /// HTTP/1.1 默认复用，只有显式 `connection: close` 才关；HTTP/1.0 反过来，得显式
+    /// `connection: keep-alive` 才复用。只认这两个标记，不认 `Proxy-Connection`。
+    pub fn wants_keep_alive(&self) -> bool {
+        let tokens = self
+            .header("connection")
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        if tokens.split(',').any(|token| token.trim() == "close") {
+            return false;
+        }
+        if self.version.eq_ignore_ascii_case("HTTP/1.0") {
+            return tokens.split(',').any(|token| token.trim() == "keep-alive");
+        }
+        true
+    }
 }
 
 /// 中转自己认领的路径。判据只看**末尾**（见 `strip_deploy_prefix`）。
@@ -375,8 +393,25 @@ pub async fn respond_with(
     body: &[u8],
     extra_headers: &[(String, String)],
 ) -> std::io::Result<()> {
+    respond_with_conn(reader, status, content_type, body, extra_headers, false).await
+}
+
+/// 同上，但由调用方声明这条连接还能不能接着用。
+///
+/// 只有「响应体已经完整写出、请求体也已读完」的路径可以传 `true`；其余一律走
+/// `respond_with`（写 `connection: close`），别让客户端在一条马上要被收掉的连接上
+/// 再发下一个请求。
+pub async fn respond_with_conn(
+    reader: &mut BufReader<TcpStream>,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(String, String)],
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: {connection}\r\n",
         status_reason(status),
         body.len()
     );
@@ -720,18 +755,21 @@ pub async fn handle_owned_path(
     head: &RequestHead,
     slot: &Arc<TunnelSlot>,
     peer: Option<std::net::SocketAddr>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<Option<bool>> {
     let pathname = head.normalized_pathname();
     let stripped = strip_deploy_prefix(&pathname);
     // 历史 blob 拉取：`GET /api/mobile/v1/blob/<scope>/<key>`。只在 `BLOB_STORE` 开时
     // 认领；关着时原样落到下面的转发/404，行为与没有这条路径一样。
     if let Some(rest) = stripped.strip_prefix("/api/mobile/v1/blob/") {
-        return handle_blob_get(reader, head, rest).await;
+        return handle_blob_get(reader, head, rest).await.map(|handled| handled.then_some(false));
     }
     match stripped {
         "/healthz" => {
-            respond_text(reader, 200, "ok").await?;
-            Ok(true)
+            let keep = head.wants_keep_alive();
+            respond_with_conn(
+                reader, 200, "text/plain; charset=utf-8", b"ok", &[], keep,
+            ).await?;
+            Ok(Some(keep))
         }
         "/api/mobile/v1/health" => {
             if head.method != "GET" {
@@ -741,15 +779,18 @@ pub async fn handle_owned_path(
                     r#"{"ok":false,"error":"method not allowed"}"#,
                 )
                 .await?;
-                return Ok(true);
+                return Ok(Some(false));
             }
             // 地址体检：手机在配对/接入**之前**问「这个地址上是谁」，因此刻意不鉴权。
             //
             // 回答只有服务名，**不带版本号**。App 只用 `service` 分辨「填的是中转还是宿主」，
             // 从上线到现在没有任何客户端读过版本；而在公网上把精确版本报给每一个路过的
             // 扫描器，等于替对方挑好该打哪一版。版本要看就去 `/status`（只答本机）。
-            respond_json(reader, 200, HEALTH_BODY).await?;
-            Ok(true)
+            let keep = head.wants_keep_alive();
+            respond_with_conn(
+                reader, 200, "application/json; charset=utf-8", HEALTH_BODY.as_bytes(), &[], keep,
+            ).await?;
+            Ok(Some(keep))
         }
         "/status" => {
             // 只答本机来源。这一条对外说的是「这台上有多少实例、多少台插件过旧、镜像占了
@@ -757,7 +798,7 @@ pub async fn handle_owned_path(
             // 给扫描器一份现成的侦察报告，而运维本来就在机器上 curl。
             if !status_allowed(peer, head) {
                 respond_text(reader, 404, NOT_FOUND).await?;
-                return Ok(true);
+                return Ok(Some(false));
             }
             // 在线状态只回答「隧道通没通」。那些数字全是计数，没有实例 id、没有设备、
             // 也没有任何一份清单的内容：账本有多大、预算多少、有多少条隧道连上却没自报家门。
@@ -791,21 +832,24 @@ pub async fn handle_owned_path(
                     .unwrap_or_else(|| "null".to_string()),
                 crate::ws::unregistered_timeouts()
             );
-            respond_json(reader, 200, &body).await?;
-            Ok(true)
+            let keep = head.wants_keep_alive();
+            respond_with_conn(
+                reader, 200, "application/json; charset=utf-8", body.as_bytes(), &[], keep,
+            ).await?;
+            Ok(Some(keep))
         }
         other => {
             // 插件 OTA 临时通道共用控制台数据库，需要 PLATFORM_ENABLED=1。
             // 单独匹配宿主救急路径，不额外开启独立服务。
             if let Some(rest) = other.strip_prefix("/api/desktop-plugins/ota/") {
                 let Some(console) = crate::console() else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let body = match read_ota_body(reader, head, rest, &console.config).await {
                     Ok(body) => body,
                     Err(response) => {
                         respond_console(reader, &response).await?;
-                        return Ok(true);
+                        return Ok(Some(false));
                     }
                 };
                 if head.method == "GET" && rest.starts_with("download/") {
@@ -813,7 +857,7 @@ pub async fn handle_owned_path(
                         Ok(download) => respond_ota_download(reader, download, head).await?,
                         Err(response) => respond_console(reader, &response).await?,
                     }
-                    return Ok(true);
+                    return Ok(Some(false));
                 }
                 let response = match (head.method.as_str(), rest) {
                     ("GET", "latest") => {
@@ -830,13 +874,13 @@ pub async fn handle_owned_path(
                     _ => crate::console::ConsoleResponse::text(404, "not found\n"),
                 };
                 respond_console(reader, &response).await?;
-                return Ok(true);
+                return Ok(Some(false));
             }
 
             // 控制台：只有开启时（PLATFORM_ENABLED=1）才认领这些路径。
             // 没开时它们和其它路径一样进隧道，行为与加控制台之前完全一致。
             let Some(console) = crate::console() else {
-                return Ok(false);
+                return Ok(None);
             };
             if console.matches_api(other) {
                 // 控制台要读 POST 体（只有被控端上报那条会用到，但读法统一）。
@@ -847,7 +891,7 @@ pub async fn handle_owned_path(
                             error.status(), serde_json::json!({"ok": false, "error": error.message()}),
                         );
                         respond_console(reader, &response).await?;
-                        return Ok(true);
+                        return Ok(Some(false));
                     }
                 };
                 let response = console
@@ -861,7 +905,7 @@ pub async fn handle_owned_path(
                     )
                     .await;
                 respond_console(reader, &response).await?;
-                return Ok(true);
+                return Ok(Some(false));
             }
             if console.matches_web(other) {
                 let response = crate::console::serve_web(&console, other);
@@ -870,29 +914,59 @@ pub async fn handle_owned_path(
                     vec![("cache-control".to_string(), "no-cache".to_string())]
                 } else { Vec::new() };
                 respond_with(reader, response.status, response.content_type, &response.body, &extra).await?;
-                return Ok(true);
+                return Ok(Some(false));
             }
-            Ok(false)
+            Ok(None)
         }
     }
 }
 
 /// 处理一个 TCP 连接。HTTP 与 WebSocket 升级都在这里分流。
+///
+/// 普通 HTTP 在这条连接上按序服务：转发成功且响应带完整边界（content-length 或收口
+/// 的 chunked）时复用同一条 TCP 连接等下一个请求，空闲超时就静默收掉。WebSocket 升级、
+/// 中转自己认领的路径、请求体没读完就早退的错误响应仍然是一问一答后关连接——那些分支
+/// 的关闭标记由各自的写函数决定。
 pub async fn serve_connection(stream: TcpStream, slot: Arc<TunnelSlot>) -> std::io::Result<()> {
-    let peer = stream.peer_addr().ok();
     let mut reader = BufReader::new(stream);
+    let mut reused = false;
+    loop {
+        let (next, keep_alive) = serve_one_request(reader, slot.clone(), reused).await?;
+        let Some(next) = next else {
+            // 升级成 WebSocket 之后连接归那条会话管，普通 HTTP 循环到此为止。
+            return Ok(());
+        };
+        reader = next;
+        if !keep_alive {
+            return Ok(());
+        }
+        reused = true;
+    }
+}
+
+/// 服务这条连接上的一个请求。返回连接本身（含已经预读的后续字节）以及是否继续复用。
+async fn serve_one_request(
+    mut reader: BufReader<TcpStream>,
+    slot: Arc<TunnelSlot>,
+    reused: bool,
+) -> std::io::Result<(Option<BufReader<TcpStream>>, bool)> {
+    let peer = reader.get_ref().peer_addr().ok();
 
     let head = match read_request_head(&mut reader).await {
         Ok(head) => head,
-        Err(ParseError::Closed) => return Ok(()),
+        Err(ParseError::Closed) => return Ok((Some(reader), false)),
         Err(ParseError::Timeout) => {
+            // 复用中的空闲连接等不到下一个请求：静默收掉，不拿 408 去惊动客户端。
+            if reused {
+                return Ok((Some(reader), false));
+            }
             respond_text(&mut reader, 408, "request header timeout").await?;
-            return Ok(());
+            return Ok((Some(reader), false));
         }
         Err(ParseError::Malformed(reason)) => {
             log(format!("请求格式错误：{reason}"));
             respond_text(&mut reader, 400, "bad request").await?;
-            return Ok(());
+            return Ok((Some(reader), false));
         }
     };
 
@@ -906,20 +980,22 @@ pub async fn serve_connection(stream: TcpStream, slot: Arc<TunnelSlot>) -> std::
     // 判定抢答成 200，那就不是 404 了。
     if is_control_plane_path(&head.normalized_pathname()) {
         respond_text(&mut reader, 404, NOT_FOUND).await?;
-        return Ok(());
+        return Ok((Some(reader), false));
     }
 
     // 升级请求先判：`/tunnel` 是宿主，其余一律当作手机 WS 桥接。
     if head.is_websocket_upgrade() {
         if strip_deploy_prefix(&head.normalized_pathname()) == "/tunnel" {
-            return crate::ws::accept_tunnel(reader, head, slot, peer).await;
+            crate::ws::accept_tunnel(reader, head, slot, peer).await?;
+            return Ok((None, false));
         }
-        return crate::ws::accept_phone_ws(reader, head, slot).await;
+        crate::ws::accept_phone_ws(reader, head, slot).await?;
+        return Ok((None, false));
     }
 
     // 普通 HTTP：先看是不是中转自己认领的路径。
-    if handle_owned_path(&mut reader, &head, &slot, peer).await? {
-        return Ok(());
+    if let Some(keep_alive) = handle_owned_path(&mut reader, &head, &slot, peer).await? {
+        return Ok((Some(reader), keep_alive));
     }
     // 宿主那条隧道不在的时候，中转手上还有它最后推上来的那份清单（见 `mirror`）。
     //
@@ -948,7 +1024,7 @@ pub async fn serve_connection(stream: TcpStream, slot: Arc<TunnelSlot>) -> std::
                         &[("x-dsh-relay-mirror".to_string(), "stale".to_string())],
                     )
                     .await?;
-                    return Ok(());
+                    return Ok((Some(reader), false));
                 }
             } else {
                 mirror_fallback = Some(fallback);
@@ -972,7 +1048,7 @@ pub async fn serve_connection(stream: TcpStream, slot: Arc<TunnelSlot>) -> std::
     let tunnel = if instance.trim().is_empty() {
         if !is_pairing_route(&head.normalized_pathname()) {
             respond_text(&mut reader, 404, NOT_FOUND).await?;
-            return Ok(());
+            return Ok((Some(reader), false));
         }
         match slot.sole() {
             Some(tunnel) => tunnel,
@@ -983,7 +1059,7 @@ pub async fn serve_connection(stream: TcpStream, slot: Arc<TunnelSlot>) -> std::
                     r#"{"ok":false,"error":"this relay has more than one host online; scan the QR code instead of typing the pairing code"}"#
                 };
                 respond_json(&mut reader, 503, body).await?;
-                return Ok(());
+                return Ok((Some(reader), false));
             }
         }
     } else {
@@ -997,12 +1073,14 @@ pub async fn serve_connection(stream: TcpStream, slot: Arc<TunnelSlot>) -> std::
                 _ => r#"{"ok":false,"error":"that host is not connected to this relay"}"#.to_string(),
             };
             respond_json(&mut reader, 503, &body).await?;
-            return Ok(());
+            return Ok((Some(reader), false));
         };
         tunnel
     };
 
-    crate::proxy::proxy_request(reader, head, tunnel, slot, mirror_fallback).await
+    let (reader, keep_alive) =
+        crate::proxy::proxy_request(reader, head, tunnel, slot, mirror_fallback).await?;
+    Ok((Some(reader), keep_alive))
 }
 
 #[cfg(test)]
@@ -1320,7 +1398,13 @@ mod tests {
             serve_connection(stream, slot).await.unwrap();
         });
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        client.write_all(raw_request.as_bytes()).await.unwrap();
+        // 这些用例都靠读到连接结束来收尾，显式要求关连接；复用由 proxy 的 keep-alive 用例覆盖。
+        let raw = if raw_request.to_ascii_lowercase().contains("connection:") {
+            raw_request.to_string()
+        } else {
+            raw_request.replacen("\r\n\r\n", "\r\nconnection: close\r\n\r\n", 1)
+        };
+        client.write_all(raw.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1445,6 +1529,60 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         assert!(response.contains("dsh-mobile-relay"), "{response}");
         assert!(!response.contains("version"), "{response}");
+    }
+
+    async fn read_http_response(client: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            client.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        let length = text
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        client.read_exact(&mut body).await.unwrap();
+        format!("{text}{}", String::from_utf8_lossy(&body))
+    }
+
+    /// 探活是手机最频繁的请求：第两条必须还走同一条连接，不能每问一次重新握手。
+    #[tokio::test]
+    async fn health_probes_reuse_one_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slot = Arc::new(TunnelSlot::new());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_connection(stream, slot).await.unwrap();
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        for _ in 0..2 {
+            client
+                .write_all(b"GET /api/mobile/v1/health HTTP/1.1\r\nhost: relay\r\n\r\n")
+                .await
+                .unwrap();
+            let response = read_http_response(&mut client).await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(
+                response.to_ascii_lowercase().contains("connection: keep-alive"),
+                "探活也必须复用连接：{response}"
+            );
+        }
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("客户端断开后服务端应退出")
+            .unwrap();
     }
 
     /// `/status` 只认本机来源：公网那边拿到的是 404，和不存在路径一样。
