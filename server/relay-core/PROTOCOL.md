@@ -12,8 +12,8 @@
 
 | type | 名称 | id | 载荷 | 用途 |
 |---|---|---|---|---|
-| 0x01 | register | 0 | JSON `{instanceId, name?, version?, license?, secret?, lanUrls?, lanCandidates?}` | 宿主登记实例；同一实例重连只取代自己。`version` 是宿主正在跑的三段插件版本：中转记录它，配置 `MIN_PLUGIN_VERSION` 时拒绝低于门槛或没报有效版本的宿主。`license` 供控制台准入复核；配置 `TUNNEL_REGISTER_SECRET` 时 `secret` 必须匹配。`name/lanUrls/lanCandidates` 是宿主附带的元信息，当前 Rust 中转不据此选路。**不发送 pairingCode** |
-| 0x02 | registered | 0 | JSON `{ok, mirror, blobUpload?}` | 中转确认注册。`mirror` 是本节点的镜像口径：`false`（`MIRROR_CACHE=0` 的纯转发节点）表示收下整份镜像也只留凭据摘要、正文解析完就丢，宿主据此只推摘要帧（清单与工作区各只带 `ok`+`revision`、外加 `creds`）。老宿主只认帧类型、不读内容，多这个字段没有影响。`blobUpload` 是本连接的分片上传能力，见下节 |
+| 0x01 | register | 0 | JSON `{instanceId, name?, version?, license?, secret?, lanUrls?, lanCandidates?}` | 宿主登记实例；同一实例重连只取代自己。`version` 是宿主正在跑的三段插件版本：中转记录它，配置 `MIN_PLUGIN_VERSION` 时拒绝低于门槛或没报有效版本的宿主。`license` 供控制台准入复核；限制模式下它与宿主实例号（`instanceId`，握手头 `x-dsh-device` 同值）一起判：码没绑过设备时首次注册自动绑上，绑的是别的实例则回 `wsError` 拒绝并说明原因，控制台解绑后可重绑；没带 `instanceId` 的老宿主不落绑定。配置 `TUNNEL_REGISTER_SECRET` 时 `secret` 必须匹配。`name/lanUrls/lanCandidates` 是宿主附带的元信息，当前 Rust 中转不据此选路。**不发送 pairingCode** |
+| 0x02 | registered | 0 | JSON `{ok, mirror, blobUpload?, licenseDevice?, licenseBoundAt?}` | 中转确认注册。`mirror` 是本节点的镜像口径：`false`（`MIRROR_CACHE=0` 的纯转发节点）表示收下整份镜像也只留凭据摘要、正文解析完就丢，宿主据此只推摘要帧（清单与工作区各只带 `ok`+`revision`、外加 `creds`）。老宿主只认帧类型、不读内容，多这个字段没有影响。`blobUpload` 是本连接的分片上传能力，见下节。`licenseDevice`/`licenseBoundAt` 是限制模式下这轮注册的绑定回执（绑到哪个宿主实例、何时绑的），未绑定时不出现 |
 | 0x03 | updatePairing | 0 | JSON `{}` | 保留编号，宿主不再发送，中转不读取 |
 | 0x04 | httpRequest | N | JSON `{method, path, headers}` | 手机请求头送到宿主 |
 | 0x05 | httpBody | N | bytes | 请求体；空载荷表示结束 |
@@ -38,7 +38,7 @@
 | 0x18 | revokeAll | 0 | JSON | 保留编号 |
 | 0x19 | revokeAllAck | 0 | JSON | 保留编号 |
 | 0x1C | migrate | 0 | JSON `{"to":"<新中转地址>","at":<毫秒>}` | 宿主断开旧隧道之前登记「我搬到 `to` 了」；`to` 为空串表示撤销这条记录。当前中转已不再据此指路（地址由总控下发），此帧保留在类型表里以兼容宿主发送 |
-| 0x1D | blobPut | 0 或 N | JSON：旧 `{scope, key, creds, cipher}`；协商分片/ack 见下节 | 宿主把用实例历史密钥（HK）加密好的历史 blob 推给中转：`scope` 为 `messages` 或 `file`，`key` 是 sessionId / fileId，`creds` 是本实例当前有效设备凭据的 `[{hash, expiresAt}]`（sha256 hex + 过期毫秒，供中转做拉取鉴权），`cipher` 是信封字节的 base64url。旧 `id=0` 仍发整包，`cipher` 为空串表示**只更新 creds/元数据**、不动已落盘的密文；没有分片回执。协商后 `id=N` 复用同一编号双向传片/回执。中转**只存密文、永不持钥、永不解密**；`BLOB_STORE` 关时旧控制帧仍直接忽略 |
+| 0x1D | blobPut | 0 或 N | JSON：旧 `{scope, key, creds, cipher}`；协商分片/ack 见下节 | 宿主把用实例历史密钥（HK）加密好的历史 blob 推给中转：`scope` 为 `messages` 或 `file`，`key` 是 sessionId / fileId，`creds` 是本实例当前有效设备凭据的 `[{hash, expiresAt}]`（sha256 hex + 过期毫秒，供中转做拉取鉴权），`cipher` 是信封字节的 base64url。旧 `id=0` 仍发整包，`cipher` 为空串表示**只更新 creds/元数据**、不动已落盘的密文；旧链路上这一发没有回执。协商后 `id=N` 复用同一编号双向传片/回执；`credsAck:true` 的中转对空 `cipher` 也收非零 id，并回一条 `{ok,credsOnly,miss}`（见下节）。中转**只存密文、永不持钥、永不解密**；`BLOB_STORE` 关时旧控制帧仍直接忽略 |
 | 0x1E | blobDelete | 0 | JSON `{scope, key}` 或 `{scope, keys:[...]}` | 宿主让中转删掉已推过的 blob（会话删除 / 归档清空 / 吊销全部）。只删这条隧道自己登记的 instanceId 名下的条目 |
 | 0x1F | blobOffsetQuery | N | JSON `{}` | 查本连接保留的已落盘上传进度。中转用 `blobPut`（0x1D）同 id 回执，载荷带 `query:true`：有进度回 `ok:true,id,scope,key,offset,total,done`，没有回 `ok:false,error:"no blob upload in progress"`。老中转不认此帧也不回话，宿主按超时从零开始 |
 
@@ -53,10 +53,10 @@
 中转仅在 blob 仓库真实可用时，在 `registered` 中提供：
 
 ```json
-{"ok":true,"mirror":false,"blobUpload":{"maxChunkBytes":49152,"maxBlobBytes":5242880}}
+{"ok":true,"mirror":false,"blobUpload":{"maxChunkBytes":49152,"maxBlobBytes":5242880,"ttlSeconds":604800,"credsAck":true}}
 ```
 
-`maxBlobBytes` 是本节点配置的单条密文上限，示例为 5 MiB；`maxChunkBytes` 当前为 49152。两者均须为正的安全整数。`blobUpload` 缺失、关闭或任一上限无效时，宿主不使用分片，继续发旧 `blobPut id=0`。旧整包与 `cipher:""` 凭据刷新语义保持不变，凭据刷新始终走 `id=0`。协商只对当前连接有效，断线或 stop 后清除，重连重新读取 `registered`。
+`maxBlobBytes` 是本节点配置的单条密文上限，示例为 5 MiB；`maxChunkBytes` 当前为 49152。两者均须为正的安全整数。`ttlSeconds` 是本节点按「最近一次访问」判过期的空闲时长（`BLOB_TTL_SECONDS`，示例为 7 天）：宿主按它算静置 blob 的续期节拍（TTL/3 再留余量），不再写死一个数。`credsAck` 为 `true` 表示空 `cipher` 的 creds-only 投放会回一条回执，见下。`blobUpload` 缺失、关闭或任一上限无效时，宿主不使用分片，继续发旧 `blobPut id=0`。旧整包语义保持不变。协商只对当前连接有效，断线或 stop 后清除，重连重新读取 `registered`。
 
 分片仍用 `blobPut=0x1D`，宿主以非零 `u32` 递增 id 标识上传。每条隧道最多一条在途上传，blob 的未决回执表与 HTTP/WS 的 pending 独立，按帧类型与方向分流。宿主发片，中转以相同类型、相同 id 回 ack：
 
@@ -64,6 +64,8 @@
 - 后续片：`{offset,total,final,cipher}`，可省略首片的 `scope/key/creds`。
 - 成功回执：`{ok:true,nextOffset,done}`。
 - 失败回执：`{ok:false,nextOffset:0,done:false,error}`，`error` 为错误文字。
+
+**creds-only 续期**：`credsAck` 为真的连接上，宿主把空 `cipher` 的 `{scope,key,creds}` 用非零 id 发给中转（回执只按非零 id 路由回上传机），中转以同 id 回 `{ok:true,credsOnly:true}`；目标不在（TTL 收了、中转重启过、实例被清）或写盘失败回 `{ok:false,credsOnly:true,miss:true}`，宿主清掉本地「已推」账、下一轮重推正文。老宿主仍在 `id=0` 上发空 `cipher`：中转照旧只更新元数据，回执发在 `id=0` 上但老宿主不读它。
 
 `cipher` 是**每片独立编码**的 base64url。`offset`、`total`、`nextOffset` 与两个能力上限都按解码后的信封字节计量；宿主先切信封字节再分别编码，不能按 base64 文本截片。每片从中转上次确认的 `nextOffset` 接着发，`total` 固定且大于零，不超过 `maxBlobBytes`；解码后的每片非空且不超过 `maxChunkBytes`。非尾片必须满足 `offset + 片长 < total` 且 `final:false`；尾片必须满足 `offset + 片长 === total` 且 `final:true`。不允许零长上传或空尾片。
 

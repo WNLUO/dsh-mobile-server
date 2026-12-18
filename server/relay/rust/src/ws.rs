@@ -1,3 +1,5 @@
+// 2026-12-19：激活码按宿主实例绑定：首次注册自动绑、换实例拒绝、控制台解绑后可重绑；
+// 注册帧的准入拒绝先等 wsError 写出去再断链。
 // 2026-12-18：重连接管旧隧道改走 kill（打断旧读循环）；心跳判死改用单调钟；
 // 手机 WS 的 wsUpgrade 挪到 101 之前，被拒回 503 而不是裸 1006。
 // 2026-12-13：公用中转按设备限流（读侧扣桶/拒帧）与业务帧空闲断链，开关默认关。
@@ -104,17 +106,45 @@ pub(crate) fn read_frame_charges_device(
 /// `tunnelAuth` 说明这次连接是**按密钥校验过**（`"secret"`）还是**没校验**（`"none"`），
 /// 宿主据此在面板上提示「这台中转没开注册校验」。老宿主只认帧类型、不读内容，多一个
 /// 字段没有任何影响；没有这个字段就按「没校验」处理，所以新宿主 + 老中转也照旧。
-fn registered_ack(mirror_cache: bool, tunnel_auth: &str) -> String {
-    registered_ack_with_blob(mirror_cache, crate::blob_store().is_some(), tunnel_auth)
+///
+/// `licenseDevice` / `licenseBoundAt` 只在限制模式且这轮注册把码绑到本实例（或本来
+/// 就绑着本实例）时出现，是「绑定生效了」的回执；老宿主不读它，行为不变。
+fn registered_ack(
+    mirror_cache: bool,
+    tunnel_auth: &str,
+    license_device: Option<&crate::store::Device>,
+) -> String {
+    registered_ack_with_blob(
+        mirror_cache,
+        crate::blob_store().is_some(),
+        tunnel_auth,
+        license_device,
+    )
 }
 
-fn registered_ack_with_blob(mirror_cache: bool, blob: bool, tunnel_auth: &str) -> String {
+fn registered_ack_with_blob(
+    mirror_cache: bool,
+    blob: bool,
+    tunnel_auth: &str,
+    license_device: Option<&crate::store::Device>,
+) -> String {
     let mut value = serde_json::json!({"ok":true,"mirror":mirror_cache,"tunnelAuth":tunnel_auth});
     if blob {
+        // `ttlSeconds` 是本节点判过期用的空闲时长（`BLOB_TTL_SECONDS`）：宿主按它算续期节拍
+        // （TTL/3 再退一段余量），中转把 TTL 调短时宿主的续期跟着走，不会「续期晚于过期」。
+        //
+        // `credsAck` 说明 creds-only 投放（空 cipher）会回一条带 `credsOnly` 的回执：宿主据此
+        // 判断那条 blob 还在不在（TTL 收了 / 中转重启过就回 miss，下一轮重推正文）。
         value["blobUpload"] = serde_json::json!({
             "maxChunkBytes": crate::blobstore::upload::MAX_CHUNK_BYTES,
             "maxBlobBytes": crate::config().max_blob_bytes,
+            "ttlSeconds": crate::config().blob_ttl_seconds,
+            "credsAck": true,
         });
+    }
+    if let Some(device) = license_device {
+        value["licenseDevice"] = serde_json::json!(device.device_id);
+        value["licenseBoundAt"] = serde_json::json!(device.bound_at);
     }
     value.to_string()
 }
@@ -292,12 +322,84 @@ fn retire_replaced_tunnel(previous: &Arc<Tunnel>) {
     crate::proxy::fail_all_pending(previous, "replaced");
 }
 
+/// 激活码已经绑在另一台宿主上时的拒绝原文。
+///
+/// 宿主 `relay/tunnel.js` 按词干 `/bound to another device/i` 把它翻成
+/// `license_device_bound`，提示去控制台解绑；改字要两边一起改。
+const LICENSE_BOUND_ELSEWHERE: &str =
+    "license is bound to another device; unbind it in the relay console first";
+
+/// 限制模式下，把激活码与这台宿主实例对上。
+///
+/// 控制台的 `/licenses/bind` 是给手机/手工绑定用的，宿主从来没有调用方；这条路径才是
+/// 「一个码一台电脑」真正生效的地方：
+///   - 码没绑过任何设备：`bind=false` 时只放行不落账（握手先过），`bind=true` 时写入
+///     `devices`（device_id = 宿主 instanceId，bound_at = 此刻），也就是**首次注册自动绑定**；
+///   - 码已经绑的就是这个实例：刷新 `last_seen_at` 后放行；
+///   - 码绑的是别的实例：拒绝，并给出可读原因——宿主把原文翻成「去控制台解绑」；
+///   - 控制台解绑会删掉这条设备记录，下一次注册重新走自动绑定，所以解绑后可重绑。
+///
+/// 开放模式完全不看这一格，也不产生绑定：控制台切到限制模式才启用。
+fn license_device_admission(
+    console: &crate::console::Console,
+    license_code: &str,
+    device_id: Option<&str>,
+    device_name: &str,
+    bind: bool,
+) -> Result<Option<crate::store::Device>, String> {
+    if console.admission_mode() != "restricted" {
+        return Ok(None);
+    }
+    // 码本身的存在性 / 吊销 / 空码都在这里判，和原来调用 check_admission 的口径一致。
+    console.check_admission(license_code, None)?;
+    let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        // 没自报设备号（老宿主）：保持原来的行为，不阻断，也不落绑定。
+        return Ok(None);
+    };
+    let code = crate::store::normalize_license_code(license_code);
+    let Some(license) = console.store.find_license_by_code(&code) else {
+        // check_admission 刚判过；拿到这里只可能是并发删码，按不绑定处理。
+        return Ok(None);
+    };
+    if let Some(device) = console.store.find_device(&license.id, device_id) {
+        if device.status == "active" {
+            console.store.touch_device(&license.id, device_id);
+            return Ok(Some(device));
+        }
+    }
+    if console.store.count_active_devices(&license.id) > 0 {
+        return Err(LICENSE_BOUND_ELSEWHERE.to_string());
+    }
+    if !bind {
+        return Ok(None);
+    }
+    console
+        .store
+        .bind_device(&license.id, device_id, device_name, "")
+        .map(Some)
+        // 两个注册同时抢一个没绑过的码时这里会撞 device_limit；对外仍说「绑在别的设备上」，
+        // 因为输的那台确实该去控制台看一眼是谁先绑上了。
+        .map_err(|_| LICENSE_BOUND_ELSEWHERE.to_string())
+}
+
 /// 接管一条宿主隧道。
 pub async fn accept_tunnel(
     reader: WsReader,
     head: RequestHead,
     slot: Arc<TunnelSlot>,
     peer: Option<std::net::SocketAddr>,
+) -> std::io::Result<()> {
+    accept_tunnel_with_console(reader, head, slot, peer, crate::console()).await
+}
+
+/// 带控制台接管的入口。生产走上面的 `accept_tunnel`；测试可以塞一份内存库里的控制台，
+/// 不必依赖进程级单例（那会串到别的用例）。
+pub(crate) async fn accept_tunnel_with_console(
+    reader: WsReader,
+    head: RequestHead,
+    slot: Arc<TunnelSlot>,
+    peer: Option<std::net::SocketAddr>,
+    console: Option<Arc<crate::console::Console>>,
 ) -> std::io::Result<()> {
     // 准入：**在握手之前**判，判不过就直接回 401，连 ws 都不建立。
     //
@@ -307,13 +409,13 @@ pub async fn accept_tunnel(
     //
     // 激活码从**请求头**带（`x-dsh-license`），不走查询串：查询串会进 nginx 的
     // access log，等于把码写进日志。
-    if let Some(console) = crate::console() {
+    if let Some(console) = console.as_ref() {
         let license = head.header("x-dsh-license").unwrap_or_default();
         let device_id = head
             .header("x-dsh-device")
             .map(|v| v.trim())
             .filter(|v| !v.is_empty());
-        if let Err(reason) = console.check_admission(license, device_id) {
+        if let Err(reason) = license_device_admission(console, license, device_id, "", false) {
             log(format!("tunnel rejected at handshake: {reason}"));
             let mut reader = reader;
             let body = format!(r#"{{"ok":false,"error":"{reason}"}}"#);
@@ -548,22 +650,10 @@ pub async fn accept_tunnel(
                     .get("license")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                if let Some(console) = crate::console() {
-                    // 握手阶段已经判过一轮（那条对所有客户端生效）；这里再判一次是为了
-                    // 「租期中途被吊销」：连上之后把码吊销掉，宿主的重连会被握手挡住，
-                    // 而已经在跑的这条也会在下次注册时被踢掉。
-                    if let Err(reason) = console.check_admission(license, None) {
-                        // 拒绝时**不能回 `registered`**：宿主那半边只看帧类型、不看内容，
-                        // 回了它就会当成「连上了」。所以发一条 wsError 说明原因，然后直接断开。
-                        log(format!("tunnel rejected: {reason}"));
-                        tunnel.send_json(
-                            t::WS_ERROR,
-                            0,
-                            &format!(r#"{{"message":"{reason}"}}"#),
-                        );
-                        break 'tunnel Some(format!("admission rejected: {reason}"));
-                    }
-                }
+                let host_name = request
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
                 // **实例 id 在注册帧里，这是公用中转分发的唯一依据。**
                 // 没带 id 的连接仍然接受（比如老版本宿主），但它收不到任何按实例
                 // 分发的请求——宁可让它当哑巴，也不要把别人的请求发给它。
@@ -588,6 +678,37 @@ pub async fn accept_tunnel(
                     );
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     break 'tunnel Some("instance id too long".to_string());
+                }
+                // 限制模式准入：握手阶段已经判过一轮（那条对所有客户端生效），这里再判
+                // 一次是为了「租期中途被吊销」——连上之后把码吊销掉，宿主的重连会被握手
+                // 挡住，而已经在跑的这条也会在下次注册时被踢掉；同时把「码绑在别的实例上」
+                // 拦在落账之前。这里只校验不绑定：被密钥/版本/容量挡下的连接不该占走这个码。
+                let mut license_device = None;
+                if let Some(console) = console.as_ref() {
+                    match license_device_admission(
+                        console,
+                        license,
+                        Some(&instance_id),
+                        host_name.trim(),
+                        false,
+                    ) {
+                        Ok(device) => license_device = device,
+                        Err(reason) => {
+                            // 拒绝时**不能回 `registered`**：宿主那半边只看帧类型、不看内容，
+                            // 回了它就会当成「连上了」。所以发一条 wsError 说明原因，然后断开。
+                            log(format!("tunnel rejected: {reason}"));
+                            tunnel.send_json(
+                                t::WS_ERROR,
+                                0,
+                                &serde_json::json!({ "message": reason }).to_string(),
+                            );
+                            // 帧是经 writer 任务异步写的，立刻 break 会把它一起 abort 掉，
+                            // 宿主只看到裸 1006；等它写出去再断，宿主才能把「码绑在别的电脑上」
+                            // 和「网络断了」分开（与密钥/版本拒绝同一套收尾）。
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            break 'tunnel Some(format!("admission rejected: {reason}"));
+                        }
+                    }
                 }
                 // 注册密钥：配了就必须对上，否则任何人自报一个 instanceId 就能顶掉真宿主、
                 // 把那个实例的手机请求（含凭据头）全收走。没配就维持原样放行，自建中转按需开启。
@@ -709,6 +830,30 @@ pub async fn accept_tunnel(
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         break 'tunnel Some("too many online tunnels".to_string());
                     }
+                    // **首次注册把激活码绑到这台宿主实例。** 放在所有拒绝分支之后：
+                    // 被密钥/版本/容量挡下的连接不该占走这个码。已经绑着本实例的会走上面的
+                    // 快路径；绑着别的实例的（老宿主握手没带 x-dsh-device 的那种）在这里拒绝。
+                    if let Some(console) = console.as_ref() {
+                        match license_device_admission(
+                            console,
+                            license,
+                            Some(&instance_id),
+                            host_name.trim(),
+                            true,
+                        ) {
+                            Ok(device) => license_device = device,
+                            Err(reason) => {
+                                log(format!("tunnel rejected: {reason}"));
+                                tunnel.send_json(
+                                    t::WS_ERROR,
+                                    0,
+                                    &serde_json::json!({ "message": reason }).to_string(),
+                                );
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                break 'tunnel Some(format!("admission rejected: {reason}"));
+                            }
+                        }
+                    }
                     if let Some(previous) = slot.register_with_config(&instance_id, tunnel.clone(), &crate::config()) {
                         // 同一台机器的重连：新连接直接赢，把旧的收掉。
                         //
@@ -719,7 +864,15 @@ pub async fn accept_tunnel(
                         retire_replaced_tunnel(&previous);
                     }
                 }
-                tunnel.send_json(t::REGISTERED, 0, &registered_ack(crate::config().mirror_cache, tunnel_auth));
+                tunnel.send_json(
+                    t::REGISTERED,
+                    0,
+                    &registered_ack(
+                        crate::config().mirror_cache,
+                        tunnel_auth,
+                        license_device.as_ref(),
+                    ),
+                );
                 continue;
             }
             if matches!(frame_type, t::BLOB_PUT | t::BLOB_DELETE | t::BLOB_OFFSET_QUERY) {
@@ -1266,29 +1419,71 @@ mod tests {
         assert!(!response.contains("101 Switching"), "不能发残缺升级头");
     }
 
-    /// 重连接管旧隧道：kill 要真的叫醒旧连接的读循环，并把在途请求按「上游没了」结束。
+    /// 重连接管旧隧道：走真实 `/tunnel` 注册路径，kill 要真的叫醒旧连接的读循环，
+    /// 并把在途请求按「上游没了」结束。
     ///
     /// 只 `mark_closed` 时这一条必红——读循环还阻塞在 `source.next()` 上，没人看标志位。
+    /// 用例刻意不直接调 `retire_replaced_tunnel`：守卫要钉住的是 `accept_tunnel` 注册分支里
+    /// 那个接管调用点，有人把那一行改回 `mark_closed` 时必须当场红。
     #[tokio::test]
     async fn replaced_tunnel_is_woken_not_just_marked_closed() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slot = Arc::new(TunnelSlot::new());
+
+        // 旧连接：和真隧道一样装好 kill 开关，并在表里占着同一个实例。
         let (out, _frames) = mpsc::channel(8);
-        let tunnel = Tunnel::new(out);
+        let previous = Tunnel::new(out);
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<String>();
-        tunnel.install_kill_switch(kill_tx);
+        previous.install_kill_switch(kill_tx);
         let (head_tx, head_rx) = tokio::sync::oneshot::channel::<crate::tunnel::HttpHead>();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<crate::proxy::ResponseChunk>(8);
-        tunnel.pending.lock().unwrap().insert(7, Pending::Http(crate::tunnel::HttpPending {
+        previous.pending.lock().unwrap().insert(7, Pending::Http(crate::tunnel::HttpPending {
             sse: false, device: None, head_tx: Some(head_tx), header_deadline: None, idle_deadline: None,
             chunk_tx: Some(chunk_tx), queued_bytes: Arc::new(AtomicUsize::new(0)), paused_at: None,
         }));
-        retire_replaced_tunnel(&tunnel);
-        assert!(tunnel.is_closed());
+        slot.register("same-instance", previous.clone());
+
+        let server = tokio::spawn({
+            let slot = slot.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                crate::http::serve_connection(stream, slot).await.unwrap();
+            }
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/tunnel"))
+            .await
+            .expect("握手要过");
+        let register = serde_json::json!({"instanceId":"same-instance"}).to_string();
+        ws.send(Message::Binary(
+            dsh_relay_protocol::encode_frame(t::REGISTER, 0, &Payload::Json(register)).into(),
+        ))
+        .await
+        .unwrap();
+        let ack = loop {
+            let message = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("等注册回执超时")
+                .expect("连接提前断了")
+                .unwrap();
+            let Message::Binary(bytes) = message else {
+                panic!("注册回执应为 binary: {message:?}")
+            };
+            // 心跳首拍立即发，控制帧优先，可能抢在回执前面到达。
+            if bytes[0] == t::PING {
+                continue;
+            }
+            break bytes;
+        };
+        assert_eq!(ack[0], t::REGISTERED, "新连接要先注册成功");
+
         assert!(
             matches!(
                 tokio::time::timeout(Duration::from_secs(1), kill_rx).await,
                 Ok(Ok(reason)) if reason.contains("replaced")
             ),
-            "旧连接的读循环要当场被叫醒"
+            "接管要真的叫醒旧连接；只 mark_closed 时这里收不到 oneshot"
         );
         let head = head_rx.await.expect("等头的请求要收到合成的 502 头");
         assert_eq!(head.status, 502, "隧道没了不是超时，别让上层报 504");
@@ -1296,6 +1491,231 @@ mod tests {
             chunk_rx.try_recv(),
             Ok(crate::proxy::ResponseChunk::Error(message)) if message.contains("replaced")
         ));
+        let current = slot.get_for("same-instance").expect("表里要有新连接");
+        assert!(!Arc::ptr_eq(&current, &previous), "表里必须换成新连接");
+
+        drop(ws);
+        tokio::time::timeout(Duration::from_secs(3), server).await.expect("连接收尾超时").unwrap();
+    }
+
+    /// 测试用控制台：内存库 + 限制模式。不碰进程级单例，免得串到别的用例。
+    fn restricted_console() -> Arc<crate::console::Console> {
+        let mut config = crate::console::config::ConsoleConfig::from_env();
+        config.enabled = true;
+        config.db_path = ":memory:".into();
+        let console = crate::console::Console::new(config).expect("内存库控制台");
+        console
+            .store
+            .set_setting("admission_mode", "restricted")
+            .unwrap();
+        console
+    }
+
+    /// 一个只跑 `accept_tunnel_with_console` 的循环：每条连接先读请求头，再交给接管函数。
+    async fn start_license_relay(
+        console: Arc<crate::console::Console>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    break;
+                };
+                let mut reader = tokio::io::BufReader::new(stream);
+                let Ok(head) = crate::http::read_request_head(&mut reader).await else {
+                    continue;
+                };
+                let _ = accept_tunnel_with_console(
+                    reader,
+                    head,
+                    Arc::new(TunnelSlot::new()),
+                    Some(peer),
+                    Some(console.clone()),
+                )
+                .await;
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn dial_tunnel(
+        addr: std::net::SocketAddr,
+        license: &str,
+        device: Option<&str>,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        let mut request = format!("ws://{addr}/tunnel").into_client_request().unwrap();
+        if !license.is_empty() {
+            request
+                .headers_mut()
+                .insert("x-dsh-license", HeaderValue::from_str(license).unwrap());
+        }
+        if let Some(device) = device {
+            request
+                .headers_mut()
+                .insert("x-dsh-device", HeaderValue::from_str(device).unwrap());
+        }
+        tokio_tungstenite::connect_async(request)
+            .await
+            .expect("握手应通过")
+            .0
+    }
+
+    async fn register_host(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        instance: &str,
+        license: &str,
+        name: &str,
+    ) -> serde_json::Value {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        let payload = serde_json::json!({"instanceId":instance,"license":license,"name":name});
+        ws.send(Message::Binary(
+            dsh_relay_protocol::encode_frame(t::REGISTER, 0, &Payload::Json(payload.to_string()))
+                .into(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("等注册回执超时")
+                .expect("连接提前断了")
+                .unwrap();
+            let Message::Binary(bytes) = message else {
+                panic!("注册回执应为 binary: {message:?}")
+            };
+            // 心跳首拍立即发，控制帧优先，可能抢在回执前面到达。
+            if bytes[0] == t::PING {
+                continue;
+            }
+            assert_eq!(bytes[0], t::REGISTERED, "应当注册成功");
+            return serde_json::from_slice(&bytes[HEADER_LEN..]).expect("回执是 JSON");
+        }
+    }
+
+    async fn raw_tunnel_handshake(
+        addr: std::net::SocketAddr,
+        license: &str,
+        device: Option<&str>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut request = format!(
+            "GET /tunnel HTTP/1.1\r\nhost: relay\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nx-dsh-license: {license}\r\n"
+        );
+        if let Some(device) = device {
+            request.push_str(&format!("x-dsh-device: {device}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response).await;
+        response
+    }
+
+    /// 没绑过的码：第一次注册自动绑到宿主实例，回执里带回绑定结果。
+    #[tokio::test]
+    async fn first_registration_binds_license_to_the_host_instance() {
+        let console = restricted_console();
+        let license = console.store.create_license(None, "").unwrap();
+        let (addr, server) = start_license_relay(console.clone()).await;
+        let mut ws = dial_tunnel(addr, &license.code, Some("host-a")).await;
+        let ack = register_host(&mut ws, "host-a", &license.code, "Mac A").await;
+        assert_eq!(ack["licenseDevice"], "host-a", "回执要说明绑到了哪台宿主");
+        assert!(
+            ack["licenseBoundAt"].as_str().unwrap_or_default().len() > 10,
+            "回执要带绑定时间: {ack}"
+        );
+        let bound = console
+            .store
+            .find_device(&license.id, "host-a")
+            .expect("首次注册必须落绑定");
+        assert_eq!(bound.device_name, "Mac A");
+        assert_eq!(bound.status, "active");
+        assert_eq!(console.store.count_active_devices(&license.id), 1);
+        drop(ws);
+        server.abort();
+    }
+
+    /// 换了宿主：握手阶段就拒（带可读原因）；老宿主不走握手头时在注册帧拒，
+    /// 且 wsError 要先于关闭送达（E4 的守卫）。
+    #[tokio::test]
+    async fn another_host_is_rejected_and_the_ws_error_is_flushed_before_close() {
+        let console = restricted_console();
+        let license = console.store.create_license(None, "").unwrap();
+        console
+            .store
+            .bind_device(&license.id, "host-a", "Mac A", "")
+            .unwrap();
+        let (addr, server) = start_license_relay(console.clone()).await;
+
+        let response = raw_tunnel_handshake(addr, &license.code, Some("host-b")).await;
+        assert!(response.starts_with("HTTP/1.1 401 "), "换设备握手必须拒: {response}");
+        assert!(
+            response.contains("bound to another device"),
+            "拒绝要给出可读原因: {response}"
+        );
+
+        let mut ws = dial_tunnel(addr, &license.code, None).await;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        let payload = serde_json::json!({"instanceId":"host-b","license":license.code});
+        ws.send(Message::Binary(
+            dsh_relay_protocol::encode_frame(t::REGISTER, 0, &Payload::Json(payload.to_string()))
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let bytes = loop {
+            let message = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("等 wsError 超时")
+                .expect("连接提前断了")
+                .unwrap();
+            let Message::Binary(bytes) = message else {
+                panic!("注册拒绝应当先收到 binary wsError: {message:?}")
+            };
+            if bytes[0] == t::PING {
+                continue;
+            }
+            break bytes;
+        };
+        assert_eq!(bytes[0], t::WS_ERROR, "拒绝帧类型不对");
+        let value: serde_json::Value = serde_json::from_slice(&bytes[HEADER_LEN..]).unwrap();
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bound to another device"),
+            "wsError 要带上拒绝原因: {value}"
+        );
+        assert!(
+            console.store.find_device(&license.id, "host-b").is_none(),
+            "被拒的宿主不能被绑上"
+        );
+        drop(ws);
+        server.abort();
+    }
+
+    /// 控制台解绑之后，同一个码可以让下一台宿主绑上。
+    #[tokio::test]
+    async fn unbinding_lets_the_next_host_bind_the_same_license() {
+        let console = restricted_console();
+        let license = console.store.create_license(None, "").unwrap();
+        console
+            .store
+            .bind_device(&license.id, "host-a", "Mac A", "")
+            .unwrap();
+        assert!(console.store.unbind_device(&license.id, "host-a").unwrap());
+        let (addr, server) = start_license_relay(console.clone()).await;
+        let mut ws = dial_tunnel(addr, &license.code, Some("host-b")).await;
+        let ack = register_host(&mut ws, "host-b", &license.code, "Mac B").await;
+        assert_eq!(ack["licenseDevice"], "host-b");
+        assert!(console.store.find_device(&license.id, "host-a").is_none());
+        assert!(console.store.find_device(&license.id, "host-b").is_some());
+        drop(ws);
+        server.abort();
     }
 
     /// wsUpgrade 送不出去时要**在升级之前**回 503：101 一旦写出去，这一帧再失败就只能
@@ -1347,12 +1767,16 @@ mod tests {
     /// 「照推整份」——那是这次要省掉的两百多 GB。两条都钉住。
     #[test]
     fn registered_ack_carries_mirror_flag() {
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(true, false, "none")).unwrap(), serde_json::json!({"ok":true,"mirror":true,"tunnelAuth":"none"}));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(false, false, "none")).unwrap(), serde_json::json!({"ok":true,"mirror":false,"tunnelAuth":"none"}));
-        let capable: serde_json::Value = serde_json::from_str(&registered_ack_with_blob(false, true, "secret")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(true, false, "none", None)).unwrap(), serde_json::json!({"ok":true,"mirror":true,"tunnelAuth":"none"}));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&registered_ack_with_blob(false, false, "none", None)).unwrap(), serde_json::json!({"ok":true,"mirror":false,"tunnelAuth":"none"}));
+        let capable: serde_json::Value = serde_json::from_str(&registered_ack_with_blob(false, true, "secret", None)).unwrap();
         assert_eq!(capable["blobUpload"]["maxChunkBytes"], 49152);
         assert_eq!(capable["blobUpload"]["maxBlobBytes"], crate::config().max_blob_bytes);
+        // 宿主按回执里的 TTL 算续期节拍，不再自己写死 7 天；creds-only 也要回执才认得出 miss。
+        assert_eq!(capable["blobUpload"]["ttlSeconds"], crate::config().blob_ttl_seconds);
+        assert_eq!(capable["blobUpload"]["credsAck"], true);
         assert_eq!(capable["tunnelAuth"], "secret", "校验过的连接要告诉宿主");
+        assert!(capable.get("licenseDevice").is_none(), "没绑定时不许多出这一格");
     }
 
     /// 注册密钥比较：同值才算过，长度或任一字节不同都必须拒绝。

@@ -174,7 +174,7 @@ export function App() {
 
       <Card
         title="激活码"
-        description="一个码绑一台设备。换设备时先解绑，再把同一个码填到新设备上。"
+        description="一个码绑一台电脑（宿主实例）。第一次注册自动绑上；换电脑先在下面的设备列表里解绑。"
         actions={
           <button
             className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-accent-foreground"
@@ -209,7 +209,7 @@ export function App() {
                     disabled={busy}
                     onClick={() => chooseLicense(license)}
                   >
-                    看设备
+                    看绑定设备
                   </button>
                   <button
                     className="rounded-md border border-border px-2 py-1 text-xs"
@@ -448,7 +448,7 @@ function DevicePanel({
   return (
     <Card
       title={`设备 · ${license.code}`}
-      description="解绑之后这个码就能绑到新设备。"
+      description="解绑后，下一次注册的电脑会绑上这串码。"
       actions={
         <button className="rounded-lg border border-border px-3 py-1.5 text-xs" type="button" onClick={onClose}>
           收起
@@ -462,15 +462,16 @@ function DevicePanel({
           {error ? '设备暂未读到，可点顶部刷新重试。' : '正在读取设备…'}
         </p>
       ) : devices.length === 0 ? (
-        <Empty>这个码还没绑设备。把它填到宿主的「中转激活码」里，第一次连上就会绑住这台机器。</Empty>
+        <Empty>这个码还没绑设备。把它填到某台电脑的「中转激活码」里，它第一次注册成功时自动绑定这台电脑（宿主实例）；换电脑时先在这里解绑。</Empty>
       ) : (
         <ul className="flex flex-col gap-2">
           {devices.map((device) => (
             <li key={device.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-muted p-3">
               <div className="min-w-0">
-                <p className="text-sm text-foreground-strong">{device.deviceName || device.deviceId}</p>
+                <p className="text-sm text-foreground-strong">{device.deviceName || '未命名宿主'}</p>
+                <p className="text-xs text-foreground-muted">宿主实例 {device.deviceId}</p>
                 <p className="text-xs text-foreground-muted">
-                  {device.platform || '未知平台'} · 绑定于 {timeText(device.boundAt)} · 最近 {timeText(device.lastSeenAt)}
+                  {device.platform ? `${device.platform} · ` : ''}绑定于 {timeText(device.boundAt)} · 最近 {timeText(device.lastSeenAt)}
                 </p>
               </div>
               <button

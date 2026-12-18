@@ -1,5 +1,7 @@
 //! 每条宿主隧道串行接收有界 blob 分片，写盘确认不阻塞隧道分发。
 //! 片间空闲不再回收上传：已 fsync 的 offset 与临时文件留到创建时刻起算的过期时间。
+//! creds-only（空 cipher）投放回一条带 `credsOnly` 的回执：宿主据此认出 miss（TTL 收了 /
+//! 中转重启过）并清掉已推指纹，下一轮重推正文。
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -88,8 +90,11 @@ fn spawn_with_config(
                     delete(&worker_store, &instance, &value, &mut pending);
                     None
                 } else if id == 0 {
-                    put_legacy(&worker_store, &instance, &value);
-                    None
+                    legacy_put(&worker_store, &instance, &value)
+                } else if creds_only_frame(&value) {
+                    // 新宿主给 creds-only 用自己的 id（中转把 blobPut 按 id≠0 的回执路由回
+                    // 上传机），空 cipher + 任意 id 就是「只换元数据、要一条回执」。
+                    Some(creds_only_ack(&worker_store, &instance, &value))
                 } else {
                     Some(match receive(&worker_store, &worker_tunnel, &instance, id, &value, &mut pending, ttl) {
                         Ok((offset, done)) => json!({"ok":true,"nextOffset":offset,"done":done}),
@@ -221,12 +226,51 @@ fn receive(
     Ok((end, final_chunk))
 }
 
-fn put_legacy(store: &BlobStore, instance: &str, value: &Value) {
-    let Ok((scope, key, creds)) = metadata(value) else { return };
-    let Ok(bytes) = cipher(value) else { return };
+/// id=0 的旧协议投放：整包密文照旧存下、不回执；空密文是 creds-only 续期，要回执。
+///
+/// creds-only（`cipher` 空串）回一条带 `credsOnly` 的回执，宿主据此判断那条 blob 还在不在：
+/// 目标不在（被 TTL 收了、中转重启过、实例被清）时回 `ok:false` + `miss:true`，宿主清掉
+/// 已推指纹、下一轮重推正文。没有这条回执，续期就只是一厢情愿地发一帧，存不上也永远不知道。
+fn legacy_put(store: &BlobStore, instance: &str, value: &Value) -> Option<Value> {
+    if creds_only_frame(value) {
+        return Some(creds_only_ack(store, instance, value));
+    }
+    let Ok((scope, key, creds)) = metadata(value) else { return None };
+    let Ok(bytes) = cipher(value) else { return None };
     if !store.put(instance, &scope, &key, &bytes, creds) {
         crate::tunnel::log(format!("blob put rejected instance={instance} scope={scope} bytes={}", bytes.len()));
     }
+    None
+}
+
+/// 这一帧是不是 creds-only（空 `cipher`）。认不出 cipher 字段的一律按整包投放处理。
+fn creds_only_frame(value: &Value) -> bool {
+    value
+        .get("cipher")
+        .and_then(Value::as_str)
+        .map(|raw| raw.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// creds-only 的回执。目标不在或写盘失败都算 `miss`：两种情况宿主都该重推正文。
+fn creds_only_ack(store: &BlobStore, instance: &str, value: &Value) -> Value {
+    let kept = match metadata(value) {
+        Ok((scope, key, creds)) => {
+            let kept = store.put(instance, &scope, &key, b"", creds);
+            if !kept {
+                crate::tunnel::log(format!(
+                    "blob creds only missed instance={instance} scope={scope} key={key}"
+                ));
+            }
+            kept
+        }
+        Err(_) => {
+            // 也不能让宿主干等一条永远不来的回执。
+            crate::tunnel::log(format!("blob creds only rejected instance={instance}: invalid metadata"));
+            false
+        }
+    };
+    json!({"ok": kept, "credsOnly": true, "miss": !kept})
 }
 
 fn delete(store: &BlobStore, instance: &str, value: &Value, pending: &mut Option<PendingUpload>) {
@@ -266,6 +310,14 @@ mod tests {
         let mut decoder = dsh_relay_protocol::FrameDecoder::new(128 * 1024);
         let mut value = None;
         decoder.push(&reply, |frame| { value = Some(serde_json::from_slice::<Value>(frame.payload).unwrap()); });
+        value.expect("worker 回执必须是一帧 JSON")
+    }
+
+    async fn read_ack_with_id(replies: &mut tokio::sync::mpsc::Receiver<tokio_tungstenite::tungstenite::Message>) -> (u32, Value) {
+        let reply = replies.recv().await.unwrap().into_data();
+        let mut decoder = dsh_relay_protocol::FrameDecoder::new(128 * 1024);
+        let mut value = None;
+        decoder.push(&reply, |frame| { value = Some((frame.id, serde_json::from_slice::<Value>(frame.payload).unwrap())); });
         value.expect("worker 回执必须是一帧 JSON")
     }
 
@@ -382,6 +434,52 @@ mod tests {
         assert_eq!(query["ok"], false, "过期临时上传必须被清扫");
         assert_eq!(upload_tmp_count(&store), 0, "磁盘连续前缀也要删掉");
         drop(sender);
+    }
+
+    /// creds-only（空 cipher）投放要有回执：目标不在回 miss，宿主下一轮重推正文；整包投放不回。
+    #[tokio::test]
+    async fn creds_only_id_zero_answers_miss_then_success() {
+        let (store, tunnel, mut replies) = setup();
+        let cred = Cred { hash: super::super::sha256_bytes(b"device"), expires_at: 0 };
+        let hex = super::super::hex_of(&cred.hash);
+        let sender = spawn_with_config(store.clone(), Arc::downgrade(&tunnel), TEST_TTL, Duration::from_millis(10));
+        let creds_only = json!({"scope":"messages","key":"session","creds":[hex.clone()],"cipher":""});
+        sender.send((t::BLOB_PUT, 0, creds_only.to_string().into_bytes())).await.unwrap();
+        assert_eq!(
+            read_ack(&mut replies).await,
+            json!({"ok": false, "credsOnly": true, "miss": true}),
+            "目标不在必须明说 miss，否则宿主永远不知道正文该重推"
+        );
+        // 先落一份正文，同一条续期帧就该成功，且不动已落盘的密文。
+        assert!(store.put("instance", "messages", "session", b"payload", vec![cred]));
+        sender.send((t::BLOB_PUT, 0, creds_only.to_string().into_bytes())).await.unwrap();
+        assert_eq!(read_ack(&mut replies).await, json!({"ok": true, "credsOnly": true, "miss": false}));
+        assert_eq!(store.get("instance", "messages", "session", b"device").unwrap(), b"payload");
+        // id=0 的整包投放是旧协议：照旧没有回执（老宿主不等，回一条只是噪声）。
+        sender.send((t::BLOB_PUT, 0, chunk(0, 6, true, b"abc").to_string().into_bytes())).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), replies.recv()).await.is_err(),
+            "整包 id=0 投放不该回执"
+        );
+        assert_eq!(store.get("instance", "messages", "session", b"device").unwrap(), b"abc");
+        // 新宿主用非零 id 发 creds-only：回执按同一个 id 回去（中转只把 id≠0 的回执路由给上传机）。
+        sender.send((t::BLOB_PUT, 9, creds_only.to_string().into_bytes())).await.unwrap();
+        let (id, ack) = read_ack_with_id(&mut replies).await;
+        assert_eq!(id, 9);
+        assert_eq!(ack, json!({"ok": true, "credsOnly": true, "miss": false}));
+        drop(sender);
+    }
+
+    /// 元数据不合法的 creds-only 也要回 miss：不能让宿主等一条永远不来的回执。
+    #[test]
+    fn malformed_creds_only_frame_still_answers() {
+        let (store, _tunnel, _rx) = setup();
+        let ack = legacy_put(
+            &store,
+            "instance",
+            &json!({"scope":"settings","key":"session","creds":[],"cipher":""}),
+        );
+        assert_eq!(ack, Some(json!({"ok": false, "credsOnly": true, "miss": true})));
     }
 
     #[tokio::test]
