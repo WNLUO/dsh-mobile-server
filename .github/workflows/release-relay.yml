@@ -30,8 +30,8 @@ permissions:
 env:
   # 烤进二进制的默认更新源（config.rs 的 BUILT_IN_SOURCES）。
   # **要和 deploy/install-binary.sh 里的 DEFAULT_SOURCES 一致**：一个管装的时候从哪下，
-  # 一个管装完以后从哪儿升级。国内镜像在前是因为国内服务器基本连不上 github.com。
-  DSH_RELAY_UPDATE_SOURCE: https://dsh-hub.wnluo.com/relay-updates,https://raw.githubusercontent.com/WNLUO/dsh-mobile-server/relay-updates/relay-updates
+  # 一个管装完以后从哪儿升级。国内镜像在前，jsDelivr 次之，raw.githubusercontent 兜底。
+  DSH_RELAY_UPDATE_SOURCE: https://dsh-hub.wnluo.com/relay-updates,https://cdn.jsdelivr.net/gh/WNLUO/dsh-mobile-server@relay-updates/relay-updates,https://raw.githubusercontent.com/WNLUO/dsh-mobile-server/relay-updates/relay-updates
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -210,7 +210,7 @@ jobs:
           装（不用装 Rust、不编译）：
 
           \`\`\`
-          curl -fsSLO https://raw.githubusercontent.com/${{ github.repository }}/main/server/relay/rust/deploy/install-binary.sh
+          curl -fsSLO https://cdn.jsdelivr.net/gh/${{ github.repository }}@main/server/relay/rust/deploy/install-binary.sh
           sudo sh install-binary.sh
           \`\`\`
           NOTES

@@ -6,7 +6,8 @@
 #   install -m 0755 dsh-relay.initd /etc/init.d/dsh-relay
 #   install -m 0644 dsh-relay.confd /etc/conf.d/dsh-relay
 #   install -m 0600 dsh-relay.env  /etc/dsh-relay.env   # 按需改 HOST/PORT/开关
-#   adduser -S -D -H -s /sbin/nologin dsh-relay   # 服务不跑 root
+#   addgroup -S dsh-relay                         # BusyBox 的 adduser -S 不自动建同名组
+#   adduser -S -D -H -G dsh-relay -s /sbin/nologin dsh-relay   # 服务不跑 root
 #   chown -R dsh-relay:dsh-relay /opt/dsh-relay/logs /opt/dsh-relay/data
 #   rc-update add dsh-relay default && rc-service dsh-relay start
 #

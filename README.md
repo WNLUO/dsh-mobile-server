@@ -44,20 +44,43 @@
 
 ## 部署
 
+前提：root 权限、`curl`、systemd 或 OpenRC。Alpine 基础镜像默认没有 curl，先 `apk add --no-cache curl`（脚本检测到 Alpine 缺 curl 时也会自己装）。
+
 在一台 Linux 服务器上，`root` 跑一次：
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/WNLUO/dsh-mobile-server/main/server/relay/rust/deploy/install-binary.sh
-sudo sh install-binary.sh
+curl -fsSLO https://cdn.jsdelivr.net/gh/WNLUO/dsh-mobile-server@main/server/relay/rust/deploy/install-binary.sh
+sh install-binary.sh
 ```
 
-它下载**已经编好的静态包**（x86_64 / aarch64 都发），先核对 sha256、再真跑一次确认这个包在这台机器上起得来，然后装成 systemd 服务并打开自动更新。不用装 Rust，不用编译。
+取脚本也可换 `https://raw.githubusercontent.com/WNLUO/dsh-mobile-server/main/server/relay/rust/deploy/install-binary.sh`。
+
+它下载**已经编好的静态包**（x86_64 / aarch64 都发），先核对 sha256、再真跑一次确认这个包在这台机器上起得来，然后装成 systemd 服务、写好自动更新配置（默认关）。不用装 Rust，不用编译。
 
 包是静态链接的 musl 二进制，Rocky / Debian / Ubuntu / Alpine 共用同一份，不用挑发行版、也不用装运行时依赖。
 
 服务默认监听 `127.0.0.1:18788`，前面配 HTTPS/WSS 反向代理（Caddy 或 Nginx 都行，证书 Let's Encrypt 一类自动签发）。
 
-新版本发布后，装了的中转会自己升：下载 → 核对 → 试跑 → 替换 → 重启 → 自检，起不来自动回滚到上一版。要改代码、自己编一份改造版，走仓库里的 `deploy/install.sh`（源码路线，会装 Rust 并编译）。
+默认更新源依次试国内镜像、jsDelivr、raw.githubusercontent；清单指向 GitHub Release 而直连不通时，二进制会再试 `GITHUB_MIRROR_PREFIX`（默认 `https://gh-proxy.com/`）。无论走哪条路，sha256 都按清单逐字节核对。
+
+打开自动更新后（`SELF_UPDATE=1`），新版本发布时中转会自己升：下载 → 核对 → 试跑 → 替换 → 重启 → 自检，起不来自动回滚到上一版。要改代码、自己编一份改造版，走仓库里的 `deploy/install.sh`（源码路线，会装 Rust 并编译）。
+
+### Alpine / OpenRC
+
+Alpine 没有 systemd，`install-binary.sh` 会把 `openrc/` 里的 init 脚本、`confd`、`/etc/dsh-relay.env` 与日志轮转装到位并起服务。取脚本时把 `openrc/` 一并取到同目录：
+
+```sh
+apk add --no-cache curl
+base=https://cdn.jsdelivr.net/gh/WNLUO/dsh-mobile-server@main/server/relay/rust/deploy
+mkdir -p openrc
+curl -fsSLO "$base/install-binary.sh"
+for f in dsh-relay.initd dsh-relay.confd dsh-relay.env dsh-relay-log-rotate; do
+    curl -fsSL "$base/openrc/$f" -o "openrc/$f"
+done
+sh install-binary.sh
+```
+
+服务装在 `/etc/init.d/dsh-relay`（开机自启已加），日志按大小切分挂在 `/etc/periodic/daily/` 与 `/etc/periodic/hourly/`。手动查看用 `rc-service dsh-relay status`；运行配置与自动更新开关都在 `/etc/dsh-relay.env`（权限 600）。详细的 OpenRC 说明见 `deploy/openrc/README.md`。
 
 ## 环境变量（可选能力）
 

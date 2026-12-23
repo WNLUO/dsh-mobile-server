@@ -45,20 +45,43 @@ The box in the middle of that diagram is the service you deploy. All it does is 
 
 ## Deployment
 
+Prerequisites: root, `curl`, and systemd or OpenRC. Alpine base images do not ship `curl` — run `apk add --no-cache curl` first (the install script also installs it automatically when it detects Alpine).
+
 On a Linux server, as `root`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/WNLUO/dsh-mobile-server/main/server/relay/rust/deploy/install-binary.sh
-sudo sh install-binary.sh
+curl -fsSLO https://cdn.jsdelivr.net/gh/WNLUO/dsh-mobile-server@main/server/relay/rust/deploy/install-binary.sh
+sh install-binary.sh
 ```
 
-It downloads a **prebuilt static binary** (both x86_64 and aarch64 are published), verifies its sha256, runs it once to make sure it actually starts on this machine, then installs it as a systemd service and turns on self-update. No Rust, no build step.
+You can fetch the script from `https://raw.githubusercontent.com/WNLUO/dsh-mobile-server/main/server/relay/rust/deploy/install-binary.sh` instead.
+
+It downloads a **prebuilt static binary** (both x86_64 and aarch64 are published), verifies its sha256, runs it once to make sure it actually starts on this machine, then installs a systemd service and writes the self-update config (off by default). No Rust, no build step.
 
 The binary is statically linked against musl, so Rocky / Debian / Ubuntu / Alpine all run the same file — no per-distro choice and no runtime dependencies.
 
 The service listens on `127.0.0.1:18788` by default; put an HTTPS/WSS reverse proxy in front of it — Caddy or Nginx both work, with a certificate from Let's Encrypt or anything that renews itself.
 
-After a release, installed relays update themselves: download → verify → trial run → swap → restart → self-check, with an automatic rollback if the new one doesn't come up. To change the code and ship your own build, use `deploy/install.sh` (source route: installs Rust and compiles).
+Default sources are tried in order: the domestic mirror, jsDelivr, then raw.githubusercontent. When the manifest points to a GitHub Release that cannot be reached directly, the binary download also tries `GITHUB_MIRROR_PREFIX` (default `https://gh-proxy.com/`). Either way, the downloaded bytes are checked against the manifest's sha256.
+
+With self-update enabled (`SELF_UPDATE=1`), a release is picked up automatically: download → verify → trial run → swap → restart → self-check, with an automatic rollback if the new one doesn't come up. To change the code and ship your own build, use `deploy/install.sh` (source route: installs Rust and compiles).
+
+### Alpine / OpenRC
+
+Alpine has no systemd. `install-binary.sh` installs the init script, confd, `/etc/dsh-relay.env`, and log rotation from `openrc/` and starts the service. Fetch `openrc/` alongside the script:
+
+```sh
+apk add --no-cache curl
+base=https://cdn.jsdelivr.net/gh/WNLUO/dsh-mobile-server@main/server/relay/rust/deploy
+mkdir -p openrc
+curl -fsSLO "$base/install-binary.sh"
+for f in dsh-relay.initd dsh-relay.confd dsh-relay.env dsh-relay-log-rotate; do
+    curl -fsSL "$base/openrc/$f" -o "openrc/$f"
+done
+sh install-binary.sh
+```
+
+The service lives at `/etc/init.d/dsh-relay` (added to the default runlevel), log rotation is linked into `/etc/periodic/daily/` and `/etc/periodic/hourly/`. Check it with `rc-service dsh-relay status`; runtime config and the self-update switch live in `/etc/dsh-relay.env` (mode 600). See `deploy/openrc/README.md` for details.
 
 ## Environment variables (optional capabilities)
 

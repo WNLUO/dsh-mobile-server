@@ -10,6 +10,14 @@
 #                             ln -s /etc/periodic/daily/dsh-relay-log-rotate \
 #                                   /etc/periodic/hourly/dsh-relay-log-rotate
 #
+# 服务账号（Alpine BusyBox 的 adduser -S 不自动建同名组，必须先建组）：
+#
+#   addgroup -S dsh-relay
+#   adduser -S -D -H -G dsh-relay -s /sbin/nologin dsh-relay
+#   chown -R dsh-relay:dsh-relay /opt/dsh-relay/logs /opt/dsh-relay/data
+#
+# install-binary.sh 与这份文件一起取下来运行时，会自动执行上面这些安装步骤。
+#
 # 日志为什么要 daily + hourly 都挂：脚本按 relay.log 自己的大小判断（20MiB 才切），
 # 只挂 daily 的话每天 02:00 才检查一次，两次检查之间日志能长到任意大小——20MiB
 # 只是「下限」，不是上限。挂到 hourly 之后最坏情况才是 20MiB + 一小时增量。
